@@ -6,3 +6,4 @@ secrets/
 .env.example
 docker-compose.yml
 Makefile
+tests/

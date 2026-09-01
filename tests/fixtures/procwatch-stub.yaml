@@ -1,0 +1,40 @@
+proc:
+  name: stub-vpn
+  reset:
+    command: "/opt/vpn/vpn-reset-forticlient.sh"
+    timeout: 30
+  start:
+    command: "ip link add __VPN_IFACE__ type dummy 2>/dev/null; ip addr add 10.99.0.1/24 dev __VPN_IFACE__ 2>/dev/null; ip link set __VPN_IFACE__ up; ip route replace 10.99.1.0/24 dev __VPN_IFACE__; echo 'Tunnel is up'; sleep 3600"
+    timeout: -1
+    ready_match: "Tunnel is up"
+    failure_match: "ERROR:"
+  stop:
+    command: "/opt/vpn/vpn-stop-forticlient.sh"
+    timeout: 10
+  link:
+    iface: "__VPN_IFACE__"
+    timeout: 30
+    probe_interval: 1
+    ready_probes:
+      - "ip -o link show __VPN_IFACE__"
+      - "ip route show dev __VPN_IFACE__ | grep -q ."
+      - "ping -c 1 -W 2 __VPN_HEALTH_IP__"
+      - "getent hosts __VPN_DNS_PROBE__"
+  health:
+    command: "ping -c 1 -W 2 __VPN_HEALTH_IP__"
+    interval: 10
+    consecutive_failures: 2
+    on_degraded: reset
+    auto_restart: false
+proxies:
+  - name: dante
+    command: "danted -f /run/danted.conf"
+    listen: 1080
+    ready_timeout: 15
+  - name: tinyproxy
+    command: "tinyproxy -d -c /run/tinyproxy.conf"
+    listen: 8888
+    ready_timeout: 15
+host: "0.0.0.0"
+port: 8080
+log_level: "info"

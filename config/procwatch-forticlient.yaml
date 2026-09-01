@@ -1,19 +1,54 @@
 proc:
   name: forticlient-vpn
+
+  # Idempotent teardown — runs before every start so the link always begins clean.
+  reset:
+    command: "/opt/vpn/vpn-reset-forticlient.sh"
+    timeout: 30
+
   start:
     command: "/opt/vpn/vpn-start-forticlient.sh"
-    timeout: -1
+    timeout: -1                 # long-running client; readiness comes from the match
     ready_match: "Tunnel is up"
-    failure_match: "ERROR"
+    failure_match: "ERROR:"
+
   stop:
     command: "/opt/vpn/vpn-stop-forticlient.sh"
     timeout: 10
+
+  # "the client says connected" is not "the tunnel is usable" — proxies wait for these
+  link:
+    iface: "__VPN_IFACE__"
+    timeout: 60
+    probe_interval: 2
+    ready_probes:
+      - "ip -o link show __VPN_IFACE__"
+      - "ip route show dev __VPN_IFACE__ | grep -q ."
+      - "ping -c 1 -W 2 __VPN_HEALTH_IP__"
+      - "getent hosts __VPN_DNS_PROBE__"
+
   health:
     command: "ping -c 1 -W 2 __VPN_HEALTH_IP__"
     interval: 30
     success_exit_code: 0
     consecutive_failures: 3
     session_ttl: 0
+    on_degraded: reset        # reset | stop | none
+    auto_restart: false       # MFA push must be approved on a phone — no unattended re-dial
+    auto_restart_backoff: 60
+    max_auto_restarts: 0
+
+# Started only while the VPN is RUNNING, stopped the moment it isn't.
+proxies:
+  - name: dante
+    command: "danted -f /run/danted.conf"
+    listen: 1080
+    ready_timeout: 10
+  - name: tinyproxy
+    command: "tinyproxy -d -c /run/tinyproxy.conf"
+    listen: 8888
+    ready_timeout: 10
+
 host: "0.0.0.0"
 port: 8080
 log_level: "info"

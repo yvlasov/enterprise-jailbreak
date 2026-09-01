@@ -54,7 +54,8 @@ RUN python3 -m venv /opt/procwatch/.venv \
 COPY procwatch/main.py procwatch/manager.py procwatch/config.py /opt/procwatch/
 COPY procwatch/templates/ /opt/procwatch/templates/
 
-RUN mkdir -p /root/.config/snx-rs
+RUN mkdir -p /root/.config/snx-rs /run/tinyproxy /var/log/tinyproxy \
+    && chown tinyproxy:tinyproxy /run/tinyproxy /var/log/tinyproxy
 
 # VPN control scripts
 COPY scripts/ /opt/vpn/
@@ -76,7 +77,9 @@ EXPOSE 8080 1080 8888
 # 1080 - dante
 # 8888 - tinyproxy
 
+# Container liveness only. /health is service readiness (VPN + proxies up) and
+# would mark the container unhealthy whenever the tunnel is simply not dialed.
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
-    CMD curl -sf http://localhost:8080/health || exit 1
+    CMD curl -sf http://localhost:8080/alive || exit 1
 
 ENTRYPOINT ["/entrypoint.sh"]

@@ -155,6 +155,49 @@
   .badge-STARTING { color: var(--blue);  background: rgba(59,130,246,0.1); border: 1px solid rgba(59,130,246,0.25); }
   .badge-STOPPING { color: var(--amber); background: rgba(245,158,11,0.1); border: 1px solid rgba(245,158,11,0.25); }
   .badge-STOPPED  { color: var(--gray);  background: rgba(107,107,126,0.1);border: 1px solid rgba(107,107,126,0.25);}
+  .badge-RESETTING{ color: var(--amber); background: rgba(245,158,11,0.1); border: 1px solid rgba(245,158,11,0.25); }
+  .badge-LINKING  { color: var(--blue);  background: rgba(59,130,246,0.1); border: 1px solid rgba(59,130,246,0.25); }
+
+  /* ── proxy strip ── */
+  .proxies {
+    padding: 12px 24px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .proxies-label {
+    font-size: 10px;
+    color: var(--text-muted);
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    font-weight: 500;
+    margin-right: 4px;
+  }
+
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 3px 9px;
+    border-radius: 20px;
+    border: 1px solid var(--border2);
+    background: var(--surface2);
+    color: var(--text-dim);
+  }
+
+  .pill .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--gray); flex-shrink: 0; }
+  .pill.RUNNING  { color: var(--green); border-color: rgba(34,197,94,0.3); }
+  .pill.RUNNING  .dot { background: var(--green); }
+  .pill.STARTING { color: var(--blue);  border-color: rgba(59,130,246,0.3); }
+  .pill.STARTING .dot { background: var(--blue); animation: blink 1s ease-in-out infinite; }
+  .pill.FAILED   { color: var(--red);   border-color: rgba(239,68,68,0.3); }
+  .pill.FAILED   .dot { background: var(--red); }
+  .pill .port { color: var(--text-muted); }
 
   /* ── metrics row ── */
   .metrics {
@@ -479,6 +522,11 @@
     </div>
   </div>
 
+  <div class="proxies" id="proxyStrip" style="display:none">
+    <span class="proxies-label">proxies</span>
+    <span id="proxyPills"></span>
+  </div>
+
   <div class="controls">
     <div class="arg-row">
       <span class="arg-label">arg</span>
@@ -614,12 +662,27 @@ function render(data) {
     hthEl.className   = 'metric-value muted';
   }
 
+  renderProxies(data.proxies || []);
+
   // accordions
   renderLogs(data.action_logs);
 }
 
-const ACTION_ORDER = ['start', 'stop', 'restart', 'health'];
-const ACTION_LABELS = { start: 'start', stop: 'stop', restart: 'restart', health: 'health check' };
+function renderProxies(proxies) {
+  const strip = document.getElementById('proxyStrip');
+  const wrap  = document.getElementById('proxyPills');
+  if (!proxies.length) { strip.style.display = 'none'; return; }
+  strip.style.display = 'flex';
+  wrap.innerHTML = proxies.map(p => {
+    const title = p.last_error ? ' title="' + escapeHtml(p.last_error) + '"' : '';
+    const port  = p.listen ? '<span class="port">:' + p.listen + '</span>' : '';
+    const rst   = p.restarts ? '<span class="port">↻' + p.restarts + '</span>' : '';
+    return `<span class="pill ${p.state}"${title}><span class="dot"></span>${escapeHtml(p.name)}${port}${rst}</span>`;
+  }).join(' ');
+}
+
+const ACTION_ORDER = ['reset', 'start', 'stop', 'restart', 'health'];
+const ACTION_LABELS = { reset: 'link reset', start: 'start', stop: 'stop', restart: 'restart', health: 'health check' };
 
 function renderLogs(logs) {
   const container = document.getElementById('logsContainer');

@@ -20,14 +20,16 @@ logging.basicConfig(
 logger = logging.getLogger("procwatch")
 
 cfg = load_config()
-manager = ProcManager(cfg.proc)
+manager = ProcManager(cfg)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("ProcWatch starting — proc: %s", cfg.proc.name)
     yield
-    logger.info("ProcWatch shutting down")
+    logger.info("ProcWatch shutting down — stopping proxies")
+    # They run in their own sessions, so nothing else will signal them.
+    await manager.proxies.stop_all()
 
 
 app = FastAPI(title="ProcWatch", lifespan=lifespan)
@@ -55,6 +57,9 @@ class StatusResponse(BaseModel):
     last_health_ok: bool
     consecutive_failures: int
     action_logs: dict
+    proxies: list[dict]
+    link_probes: list[dict]
+    auto_restarts: int
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
@@ -86,6 +91,9 @@ def _build_status() -> StatusResponse:
         last_health_ok=st.last_health_ok,
         consecutive_failures=st.consecutive_failures,
         action_logs=st.action_logs,
+        proxies=st.proxies,
+        link_probes=st.link_probes,
+        auto_restarts=st.auto_restarts,
     )
 
 
@@ -128,10 +136,31 @@ async def status():
 
 @app.get("/health")
 async def health():
+    """Service readiness: the tunnel is up AND every proxy is accepting connections."""
     st = manager.status()
-    if st.state == State.RUNNING:
-        return {"status": "ok"}
-    raise HTTPException(status_code=503, detail=st.state.value)
+    if st.state != State.RUNNING:
+        raise HTTPException(status_code=503, detail=st.state.value)
+    if not await manager.proxies_healthy():
+        down = [p["name"] for p in st.proxies if p["state"] != "RUNNING"]
+        raise HTTPException(status_code=503, detail=f"proxies not listening: {down}")
+    return {"status": "ok", "proxies": [p["name"] for p in st.proxies]}
+
+
+@app.get("/alive")
+async def alive():
+    """Container liveness — ProcWatch itself is serving. Independent of VPN state."""
+    return {"status": "ok", "proc": cfg.proc.name, "state": manager.status().state.value}
+
+
+@app.get("/proxies")
+async def proxies():
+    return {"proxies": manager.status().proxies}
+
+
+@app.get("/output/tail")
+async def output_tail():
+    """Recent output from the long-running VPN client, after the ready match."""
+    return {"lines": manager.output_tail()}
 
 
 @app.get("/output/stream")
