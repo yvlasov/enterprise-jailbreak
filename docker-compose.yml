@@ -6,6 +6,11 @@ services:
     init: true                      # reap the VPN client's orphaned children
     cap_add:
       - NET_ADMIN
+    security_opt:
+      # Docker mounts /proc/sys read-only; VPN clients need it writable to set
+      # per-interface sysctls on their tunnel device. Without this the tunnel
+      # comes up and is then torn down with "Read-only file system (os error 30)".
+      - systempaths=unconfined
     ports:
       - "8080:8080"                 # ProcWatch UI/API + proxy.pac
       - "1080:1080"                 # Dante SOCKS5
@@ -15,10 +20,20 @@ services:
       CHECKPOINT_VPN_SERVER: ${CHECKPOINT_VPN_SERVER}
       CHECKPOINT_VPN_USER: ${CHECKPOINT_VPN_USER}
       CHECKPOINT_VPN_HEALTH_IP: ${CHECKPOINT_VPN_HEALTH_IP:-10.226.0.5}
+      CHECKPOINT_VPN_HEALTH_PORT: ${CHECKPOINT_VPN_HEALTH_PORT:-}
+      CHECKPOINT_VPN_HEALTH_DNS: ${CHECKPOINT_VPN_HEALTH_DNS:-}
+      CHECKPOINT_VPN_HEALTH_CMD: ${CHECKPOINT_VPN_HEALTH_CMD:-}
       CHECKPOINT_VPN_DNS_PROBE: ${CHECKPOINT_VPN_DNS_PROBE:-}
+      CHECKPOINT_VPN_DEBUG: ${CHECKPOINT_VPN_DEBUG:-0}
+      CHECKPOINT_VPN_LOG_LEVEL: ${CHECKPOINT_VPN_LOG_LEVEL:-}
       PROXY_ALLOW_CIDR: ${PROXY_ALLOW_CIDR:-127.0.0.1/32}
+      VPN_MSS_VALUE: ${VPN_MSS_VALUE:-}
+      UPSTREAM_DNS: ${UPSTREAM_DNS:-8.8.8.8}
       VPN_DNS_SERVERS: ${VPN_DNS_SERVERS:-}
       VPN_DNS_ZONES: ${VPN_DNS_ZONES:-}
+    devices:
+      # snx-rs creates snx-tun, a TUN device — NET_ADMIN alone is not enough
+      - /dev/net/tun
     restart: unless-stopped
     #volumes:
     #   - ./config/dnsmasq.conf:/config/dnsmasq.conf:ro
@@ -35,6 +50,11 @@ services:
     init: true
     cap_add:
       - NET_ADMIN
+    security_opt:
+      # Docker mounts /proc/sys read-only; VPN clients need it writable to set
+      # per-interface sysctls on their tunnel device. Without this the tunnel
+      # comes up and is then torn down with "Read-only file system (os error 30)".
+      - systempaths=unconfined
     ports:
       - "8080:8080"
       - "1080:1080"
@@ -44,8 +64,13 @@ services:
       FORTI_VPN_HOST: ${FORTI_VPN_HOST}
       FORTI_VPN_USER: ${FORTI_VPN_USER}
       FORTI_VPN_HEALTH_IP: ${FORTI_VPN_HEALTH_IP:-8.8.8.8}
+      FORTI_VPN_HEALTH_PORT: ${FORTI_VPN_HEALTH_PORT:-}
+      FORTI_VPN_HEALTH_DNS: ${FORTI_VPN_HEALTH_DNS:-}
+      FORTI_VPN_HEALTH_CMD: ${FORTI_VPN_HEALTH_CMD:-}
       FORTI_VPN_DNS_PROBE: ${FORTI_VPN_DNS_PROBE:-}
       PROXY_ALLOW_CIDR: ${PROXY_ALLOW_CIDR:-127.0.0.1/32}
+      VPN_MSS_VALUE: ${VPN_MSS_VALUE:-}
+      UPSTREAM_DNS: ${UPSTREAM_DNS:-8.8.8.8}
       VPN_DNS_SERVERS: ${VPN_DNS_SERVERS:-}
       VPN_DNS_ZONES: ${VPN_DNS_ZONES:-}
       # Same path on both sides: the bind source below is resolved by the host

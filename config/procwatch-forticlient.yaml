@@ -24,11 +24,11 @@ proc:
     ready_probes:
       - "ip -o link show __VPN_IFACE__"
       - "ip route show dev __VPN_IFACE__ | grep -q ."
-      - "ping -c 1 -W 2 __VPN_HEALTH_IP__"
+      - "__VPN_HEALTH_CMD__"
       - "getent hosts __VPN_DNS_PROBE__"
 
   health:
-    command: "ping -c 1 -W 2 __VPN_HEALTH_IP__"
+    command: "__VPN_HEALTH_CMD__"
     interval: 30
     success_exit_code: 0
     consecutive_failures: 3

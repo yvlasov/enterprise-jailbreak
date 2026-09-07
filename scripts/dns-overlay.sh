@@ -1,9 +1,15 @@
 #!/bin/bash
-# Per-VPN dnsmasq server entries. Written to the servers-file, which dnsmasq
-# re-reads on SIGHUP (its main config file is not re-read on SIGHUP).
+# Point the VPN's zones at the corporate resolvers while the tunnel is up.
+# Everything outside those zones keeps going to the default upstream.
 #
-#   dns-overlay.sh apply   # render VPN_DNS_SERVERS / VPN_DNS_ZONES
-#   dns-overlay.sh clear   # drop them when the tunnel goes away
+#   dns-overlay.sh apply   # write the zone servers, reload dnsmasq
+#   dns-overlay.sh clear   # drop them again when the tunnel goes away
+#
+# VPN_DNS_SERVERS  corporate resolvers, comma separated
+# VPN_DNS_ZONES    zones they are authoritative for, comma separated
+#
+# dnsmasq re-reads this file on SIGHUP (its main config is not re-read), so
+# nothing here requires a restart.
 set +e
 
 FILE=/run/dnsmasq-servers.conf

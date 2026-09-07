@@ -22,6 +22,18 @@ PROXY_ALLOW_CIDR="${PROXY_ALLOW_CIDR:-127.0.0.1/32}"
     echo "nameserver 127.0.0.1"
 } > /run/resolv.conf.managed
 
+# ── writable /proc/sys ──────────────────────────────────────────────────────
+# VPN clients set per-interface sysctls on their tunnel device. Docker mounts
+# /proc/sys read-only, so the tunnel establishes, the device is created, and the
+# client then tears it all down with "Read-only file system (os error 30)" —
+# which looks like a gateway or network fault, not a container permission.
+if ! (echo 0 > /proc/sys/net/ipv4/conf/all/log_martians) 2>/dev/null; then
+    echo "WARNING: /proc/sys is read-only — the VPN client will fail to configure" >&2
+    echo "         its tunnel device and the connection will drop after auth." >&2
+    echo "         Add to the service:  security_opt: [\"systempaths=unconfined\"]" >&2
+    echo "         or run with:         --security-opt systempaths=unconfined" >&2
+fi
+
 # ── per-VPN setup ───────────────────────────────────────────────────────────
 case "$VPN_TYPE" in
 
@@ -30,13 +42,31 @@ case "$VPN_TYPE" in
     : "${CHECKPOINT_VPN_USER:?CHECKPOINT_VPN_USER required}"
     VPN_IFACE="${CHECKPOINT_VPN_IFACE:-snx-tun}"
     VPN_HEALTH_IP="${CHECKPOINT_VPN_HEALTH_IP:-10.226.0.5}"
+    VPN_HEALTH_PORT="${CHECKPOINT_VPN_HEALTH_PORT:-}"
     VPN_DNS_PROBE="${CHECKPOINT_VPN_DNS_PROBE:-}"
+    VPN_HEALTH_DNS="${CHECKPOINT_VPN_HEALTH_DNS:-}"
+    VPN_HEALTH_CMD_OVERRIDE="${CHECKPOINT_VPN_HEALTH_CMD:-}"
     PROCWATCH_TEMPLATE=/config/procwatch-checkpoint.yaml
+    # CHECKPOINT_VPN_DEBUG=1 turns everything up unless a level was set by hand
+    # info by default so the web UI always shows the connection story;
+    # CHECKPOINT_VPN_DEBUG=1 turns it up to debug.
+    _DEFAULT_LOG_LEVEL=info
+    [ "${CHECKPOINT_VPN_DEBUG:-0}" = "1" ] && _DEFAULT_LOG_LEVEL=debug
 
-    # NOTE: base64 here is what snx-rs.conf expects — it is encoding, not
-    # encryption. Anyone who can read the file can read the password.
+    # The password is deliberately NOT written into snx-rs.conf by default.
+    # With a multi-factor login type (vpn_Indeed), a configured password is
+    # consumed as the answer to the *first* challenge — which is the OTP — so
+    # snx-rs answers the OTP prompt with the AD password, the gateway rejects
+    # it, and snxctl exits before the OTP prompt is ever shown. The start
+    # script supplies the password interactively at "Domain Password:" instead,
+    # matching a known-working snx-rs.conf where password= is commented out.
+    #
+    # Set CHECKPOINT_VPN_PASSWORD_IN_CONFIG=true for single-factor login types
+    # that expect it in the file. base64 there is encoding, not encryption.
     _PASS_B64=""
-    [ -n "${CHECKPOINT_VPN_PASSWORD:-}" ] && _PASS_B64=$(printf '%s' "$CHECKPOINT_VPN_PASSWORD" | base64)
+    if [ "${CHECKPOINT_VPN_PASSWORD_IN_CONFIG:-false}" = "true" ] && [ -n "${CHECKPOINT_VPN_PASSWORD:-}" ]; then
+        _PASS_B64=$(printf '%s' "$CHECKPOINT_VPN_PASSWORD" | base64)
+    fi
     umask 077
     cat > /root/.config/snx-rs/snx-rs.conf <<CONF
 login-type=${CHECKPOINT_VPN_LOGIN_TYPE:-vpn_Indeed}
@@ -44,14 +74,29 @@ user-name=${CHECKPOINT_VPN_USER}
 ${_PASS_B64:+password=${_PASS_B64}}
 server-name=${CHECKPOINT_VPN_SERVER}
 ignore-server-cert=${CHECKPOINT_VPN_IGNORE_CERT:-true}
-log-level=warning
+log-level=${CHECKPOINT_VPN_LOG_LEVEL:-${_DEFAULT_LOG_LEVEL}}
 tunnel-type=${CHECKPOINT_VPN_TUNNEL_TYPE:-ssl}
+${CHECKPOINT_VPN_CLIENT_MODE:+client-mode=${CHECKPOINT_VPN_CLIENT_MODE}}
 no-dns=true
 CONF
+    # drop the blank line left when password= is omitted
+    sed -i '/^$/d' /root/.config/snx-rs/snx-rs.conf
     umask 022
 
-    # snx-rs daemon in command mode (snxctl talks to it)
-    snx-rs --mode command --config-file /root/.config/snx-rs/snx-rs.conf &
+    # snx-rs daemon in command mode (snxctl talks to it). With debug on, keep a
+    # copy of the daemon's own log next to the session transcript — the useful
+    # detail about why a tunnel drops comes from here, not from snxctl.
+    # The daemon log is always kept on disk: some failures are only ever
+    # reported daemon-side, and the start script tails this file into the web
+    # UI when a connect fails.
+    : > /run/snx-daemon.log && chmod 600 /run/snx-daemon.log
+    echo "snx-rs log-level=${CHECKPOINT_VPN_LOG_LEVEL:-${_DEFAULT_LOG_LEVEL}} -> /run/snx-daemon.log"
+    # No `tee`: the pipeline leaves a child holding descriptors, which later
+    # shows up as a defunct process and keeps pipes open for anything that
+    # waits on EOF. Append directly instead.
+    setsid sh -c 'exec snx-rs --mode command \
+        --config-file /root/.config/snx-rs/snx-rs.conf >> /run/snx-daemon.log 2>&1' \
+        </dev/null >/dev/null 2>&1 &
     ;;
 
   forticlient)
@@ -60,7 +105,10 @@ CONF
     : "${FORTI_VPN_PASSWORD:?FORTI_VPN_PASSWORD required}"
     VPN_IFACE="${FORTI_VPN_IFACE:-ppp0}"
     VPN_HEALTH_IP="${FORTI_VPN_HEALTH_IP:-8.8.8.8}"
+    VPN_HEALTH_PORT="${FORTI_VPN_HEALTH_PORT:-}"
     VPN_DNS_PROBE="${FORTI_VPN_DNS_PROBE:-}"
+    VPN_HEALTH_DNS="${FORTI_VPN_HEALTH_DNS:-}"
+    VPN_HEALTH_CMD_OVERRIDE="${FORTI_VPN_HEALTH_CMD:-}"
     PROCWATCH_TEMPLATE=/config/procwatch-forticlient.yaml
     ;;
 
@@ -72,9 +120,34 @@ esac
 
 # ── render runtime configs (templates under /config are never modified) ─────
 
+# Health probe, in order of preference. Many corporate networks filter ICMP
+# entirely — a tunnel can carry traffic perfectly while every ping is dropped —
+# so ping is the last resort, not the default.
+#
+#   *_VPN_HEALTH_CMD   full override, any shell command
+#   *_VPN_HEALTH_DNS   resolve this name against *_VPN_HEALTH_IP (best: proves
+#                      the corporate resolver answers over the tunnel, not just
+#                      that a port is open)
+#   *_VPN_HEALTH_PORT  TCP connect to *_VPN_HEALTH_IP:port
+#   otherwise          ICMP ping
+if [ -n "$VPN_HEALTH_CMD_OVERRIDE" ]; then
+    VPN_HEALTH_CMD="$VPN_HEALTH_CMD_OVERRIDE"
+    echo "health probe: custom command"
+elif [ -n "$VPN_HEALTH_DNS" ]; then
+    VPN_HEALTH_CMD="nslookup -timeout=3 -retry=1 ${VPN_HEALTH_DNS} ${VPN_HEALTH_IP}"
+    echo "health probe: DNS ${VPN_HEALTH_DNS} @ ${VPN_HEALTH_IP}"
+elif [ -n "$VPN_HEALTH_PORT" ]; then
+    VPN_HEALTH_CMD="timeout 4 bash -c 'echo > /dev/tcp/${VPN_HEALTH_IP}/${VPN_HEALTH_PORT}'"
+    echo "health probe: TCP ${VPN_HEALTH_IP}:${VPN_HEALTH_PORT}"
+else
+    VPN_HEALTH_CMD="ping -c 1 -W 2 ${VPN_HEALTH_IP}"
+    echo "health probe: ICMP ${VPN_HEALTH_IP} — set *_VPN_HEALTH_DNS if ICMP is filtered"
+fi
+
 # ProcWatch: iface, health target, and the DNS readiness probe. With no probe
 # host configured, drop that probe rather than blocking the link on it.
-sed -e "s/__VPN_HEALTH_IP__/${VPN_HEALTH_IP}/g" \
+sed -e "s|__VPN_HEALTH_CMD__|${VPN_HEALTH_CMD}|g" \
+    -e "s/__VPN_HEALTH_IP__/${VPN_HEALTH_IP}/g" \
     -e "s/__VPN_IFACE__/${VPN_IFACE}/g" \
     "$PROCWATCH_TEMPLATE" > /run/procwatch.yaml
 if [ -n "$VPN_DNS_PROBE" ]; then
@@ -84,6 +157,39 @@ else
     echo "note: no *_VPN_DNS_PROBE set — skipping the internal-DNS readiness probe"
 fi
 export PROCWATCH_CONFIG=/run/procwatch.yaml
+
+# ── MSS clamping on the tunnel ──────────────────────────────────────────────
+# The tunnel MTU is smaller than the container's (snx-tun is typically 1350 vs
+# eth0 1500), and corporate networks commonly filter the ICMP "fragmentation
+# needed" messages that path MTU discovery depends on. When that happens large
+# segments vanish silently: handshakes succeed and bulk transfers stall.
+# Clamping the MSS on SYN packets leaving the tunnel sidesteps it, and is a
+# no-op when PMTU discovery works normally.
+#
+# The rule is installed before the interface exists — iptables accepts that and
+# starts matching once the device appears.
+#
+#   VPN_MSS_VALUE unset  clamp to path MTU automatically (default)
+#   VPN_MSS_VALUE=1310   pin this MSS (tunnel MTU minus 40)
+#   VPN_MSS_VALUE=0      disable
+if [ "${VPN_MSS_VALUE:-}" = "0" ]; then
+    echo "MSS clamp: disabled (VPN_MSS_VALUE=0)"
+else
+    if [ -n "${VPN_MSS_VALUE:-}" ]; then
+        _mss_args=(-j TCPMSS --set-mss "${VPN_MSS_VALUE}")
+        _mss_desc="--set-mss ${VPN_MSS_VALUE}"
+    else
+        _mss_args=(-j TCPMSS --clamp-mss-to-pmtu)
+        _mss_desc="--clamp-mss-to-pmtu"
+    fi
+    if iptables -t mangle -C POSTROUTING -o "$VPN_IFACE" -p tcp --tcp-flags SYN,RST SYN "${_mss_args[@]}" 2>/dev/null \
+       || iptables -t mangle -A POSTROUTING -o "$VPN_IFACE" -p tcp --tcp-flags SYN,RST SYN "${_mss_args[@]}" 2>/dev/null; then
+        echo "MSS clamp: ${VPN_IFACE} ${_mss_desc}"
+    else
+        echo "WARNING: could not install MSS clamp on ${VPN_IFACE}" \
+             "(needs NET_ADMIN and the xt_TCPMSS module)" >&2
+    fi
+fi
 
 # Proxy ACLs from a single source of truth.
 render_acl() {
@@ -115,12 +221,16 @@ echo "proxy ACL: ${PROXY_ALLOW_CIDR}"
 mkdir -p /run/tinyproxy /var/log/tinyproxy
 chown tinyproxy:tinyproxy /run/tinyproxy /var/log/tinyproxy 2>/dev/null || true
 
+# Default upstream for anything outside the VPN zones.
+sed "s/__UPSTREAM_DNS__/${UPSTREAM_DNS:-8.8.8.8}/" /config/dnsmasq.conf > /run/dnsmasq.conf
+echo "dns: upstream ${UPSTREAM_DNS:-8.8.8.8}, VPN zones -> ${VPN_DNS_SERVERS:-<unset>}"
+
 # ── resolver ────────────────────────────────────────────────────────────────
 # Keep it supervised: once /etc/resolv.conf points at 127.0.0.1, a dead dnsmasq
 # means no DNS at all in this container.
 (
     while true; do
-        dnsmasq --conf-file=/config/dnsmasq.conf --keep-in-foreground
+        dnsmasq --conf-file=/run/dnsmasq.conf --keep-in-foreground
         echo "WARNING: dnsmasq exited — restarting in 2s" >&2
         sleep 2
     done

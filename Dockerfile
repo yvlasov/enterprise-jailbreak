@@ -1,6 +1,8 @@
 FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
+# Output is streamed to a web UI, not a terminal — colour codes are just noise.
+ENV NO_COLOR=1
 
 RUN apt-get update && apt-get install -y \
     curl \
@@ -31,10 +33,30 @@ RUN apt-get update && apt-get install -y \
     && rm -rf /var/lib/apt/lists/*
 
 # snx-rs (CheckPoint VPN)
-RUN curl -fsSL -o /etc/apt/sources.list.d/snx-rs.sources \
-    https://ancwrd1.github.io/snx-rs/snx-rs.sources \
-    && apt-get update \
-    && apt-get install -y snx-rs \
+# Pinned: the apt repo only ever carries the newest release, so an unpinned
+# build silently changes VPN client version between rebuilds. 6.2.4 accepted
+# credentials against the Alfa gateway and then dropped the tunnel with
+# "unexpected EOF"; 6.1.0 is the version known to work there. Override with
+# --build-arg SNX_RS_VERSION=x.y.z, or set it empty to track the apt repo.
+ARG SNX_RS_VERSION=6.1.0
+RUN if [ -n "$SNX_RS_VERSION" ]; then \
+        arch="$(dpkg --print-architecture)"; \
+        case "$arch" in \
+            arm64) asset="linux-arm64" ;; \
+            amd64) asset="linux-x86_64" ;; \
+            *) echo "unsupported architecture: $arch" >&2; exit 1 ;; \
+        esac; \
+        curl -fsSL -o /tmp/snx-rs.deb \
+            "https://github.com/ancwrd1/snx-rs/releases/download/v${SNX_RS_VERSION}/snx-rs-v${SNX_RS_VERSION}-${asset}.deb"; \
+        apt-get update; \
+        apt-get install -y /tmp/snx-rs.deb; \
+        rm -f /tmp/snx-rs.deb; \
+    else \
+        curl -fsSL -o /etc/apt/sources.list.d/snx-rs.sources \
+            https://ancwrd1.github.io/snx-rs/snx-rs.sources; \
+        apt-get update; \
+        apt-get install -y snx-rs; \
+    fi \
     && rm -rf /var/lib/apt/lists/*
 
 # Docker CLI (for FortiClient — uses host daemon via mounted socket)

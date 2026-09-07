@@ -4,6 +4,7 @@ import logging
 import os
 import signal
 import time
+import re
 from collections import deque
 from dataclasses import dataclass
 from enum import Enum
@@ -42,6 +43,14 @@ _SECRET_ENV_VARS = (
 )
 
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def strip_ansi(text: str) -> str:
+    """Colour codes from snx-rs/openfortivpn render as garbage in the web UI."""
+    return _ANSI_RE.sub("", text)
+
+
 class Redactor:
     """Masks credentials that leak into command output (pty echo, verbose clients)."""
 
@@ -62,6 +71,7 @@ class Redactor:
     def __call__(self, text: str) -> str:
         if not text:
             return text
+        text = strip_ansi(text)
         for secret in self._secrets():
             if secret in text:
                 text = text.replace(secret, "*" * 6)
@@ -209,7 +219,12 @@ async def _run_command(
         msg = f"[timeout after {timeout}s]"
         if on_line:
             on_line(msg + "\n")
-        return CommandResult(-1, "", msg, msg), None
+        # Keep whatever was captured before the timeout — discarding it leaves
+        # "[timeout after 120s]" as the only clue to why the command hung.
+        stdout = "".join(stdout_lines)
+        stderr = "".join(stderr_lines)
+        combined = "\n".join(x for x in (stdout.strip(), stderr.strip(), msg) if x)
+        return CommandResult(-1, stdout, stderr + msg, combined), None
 
     stdout = "".join(stdout_lines)
     stderr = "".join(stderr_lines)
@@ -387,16 +402,23 @@ class ProxyRunner:
             return
 
         # A daemon that forks and detaches makes our direct child exit while the
-        # service keeps listening. That is not a crash — supervise by port.
+        # service keeps listening. That is not a crash — keep supervising it.
+        #
+        # Supervise by process group, NOT by probing the port. Probing opens and
+        # drops a TCP connection on every check, and dante logs each one as
+        # "eof from local client"; at a 2s interval that churn starved its
+        # negotiation children and real clients timed out without ever reaching
+        # the log. Signal 0 to the process group costs nothing and touches no
+        # socket.
         if self.cfg.listen and await self._probe_port():
             self._detached = True
-            logger.info("proxy %s: detached from its launcher, supervising by port",
+            logger.info("proxy %s: detached from its launcher, supervising by process group",
                         self.cfg.name)
-            while self._want_up and await self._probe_port():
-                await asyncio.sleep(2)
+            while self._want_up and self._group_alive():
+                await asyncio.sleep(5)
             if not self._want_up:
                 return
-            self.last_error = f"stopped listening on {self.cfg.listen}"
+            self.last_error = "process group exited"
         else:
             self.last_error = f"exited unexpectedly rc={rc}"
         self._emit(self.last_error + "\n")

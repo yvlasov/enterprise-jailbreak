@@ -6,7 +6,8 @@ from typing import Optional
 
 import json
 import os
-from fastapi import FastAPI, HTTPException
+from urllib.parse import parse_qs
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
@@ -37,10 +38,6 @@ app = FastAPI(title="ProcWatch", lifespan=lifespan)
 
 # ── request/response models ──────────────────────────────────────────────────
 
-class StartRequest(BaseModel):
-    arg: Optional[str] = None
-
-
 class ActionResponse(BaseModel):
     ok: bool
     returncode: int
@@ -60,6 +57,41 @@ class StatusResponse(BaseModel):
     proxies: list[dict]
     link_probes: list[dict]
     auto_restarts: int
+
+
+# ── helpers ──────────────────────────────────────────────────────────────────
+
+async def _parse_arg(request: Request) -> Optional[str]:
+    """Accept the OTP however a CLI user is likely to send it.
+
+    `curl -d '{"arg":"123456"}'` without an explicit Content-Type is sent as
+    form-urlencoded, which a JSON-only body model rejects with a confusing
+    validation error. All three of these work:
+
+        -H 'Content-Type: application/json' -d '{"arg": "123456"}'
+        -d '{"arg": "123456"}'      # JSON body, wrong/absent content-type
+        -d 'arg=123456'             # form-encoded
+        -d '123456'                 # bare token
+    """
+    raw = (await request.body()).decode(errors="replace").strip()
+    if not raw:
+        return None
+
+    if raw.startswith("{"):
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError as e:
+            raise HTTPException(status_code=400, detail=f"body is not valid JSON: {e}")
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="JSON body must be an object")
+        arg = payload.get("arg")
+        return str(arg) if arg is not None else None
+
+    if raw.startswith("arg="):
+        values = parse_qs(raw).get("arg")
+        return values[0] if values else None
+
+    return raw
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
@@ -100,8 +132,8 @@ def _build_status() -> StatusResponse:
 # ── endpoints ────────────────────────────────────────────────────────────────
 
 @app.post("/start", response_model=ActionResponse)
-async def start(req: StartRequest = StartRequest()):
-    result = await manager.start(arg=req.arg)
+async def start(request: Request):
+    result = await manager.start(arg=await _parse_arg(request))
     return ActionResponse(
         ok=result.returncode == 0,
         returncode=result.returncode,
@@ -120,8 +152,8 @@ async def stop():
 
 
 @app.post("/restart", response_model=ActionResponse)
-async def restart(req: StartRequest = StartRequest()):
-    result = await manager.restart(arg=req.arg)
+async def restart(request: Request):
+    result = await manager.restart(arg=await _parse_arg(request))
     return ActionResponse(
         ok=result.returncode == 0,
         returncode=result.returncode,

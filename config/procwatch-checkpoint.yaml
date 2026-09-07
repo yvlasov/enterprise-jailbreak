@@ -10,7 +10,7 @@ proc:
     command: "/opt/vpn/vpn-start-checkpoint.sh"
     arg_env: "CHECKPOINT_VPN_OTP"
     totp_secret_env: "CHECKPOINT_VPN_TOTP_SECRET"   # set it and re-dial goes unattended
-    timeout: 120
+    timeout: 180                # gateway negotiation can outlast the old 120s
     ready_match: "Connected since"
     failure_match: "ERROR:"
 
@@ -26,18 +26,22 @@ proc:
     ready_probes:
       - "ip -o link show __VPN_IFACE__"
       - "ip route show dev __VPN_IFACE__ | grep -q ."
-      - "ping -c 1 -W 2 __VPN_HEALTH_IP__"
+      - "__VPN_HEALTH_CMD__"
       - "getent hosts __VPN_DNS_PROBE__"
 
   health:
-    command: "ping -c 1 -W 2 __VPN_HEALTH_IP__"
+    command: "__VPN_HEALTH_CMD__"
     interval: 30
     success_exit_code: 0
     consecutive_failures: 3
     session_ttl: 0
-    on_degraded: reset        # reset | stop | none
-    auto_restart: true        # only acts when CHECKPOINT_VPN_TOTP_SECRET is set
-    auto_restart_backoff: 60
+    on_degraded: reset        # reset | stop | none — local teardown only, no dial
+    # Never re-dial on our own. The gateway's DDoS protection counts connection
+    # attempts per source IP, and an automatic reconnect loop is exactly the
+    # pattern it blocks. A dropped tunnel stops the proxies, resets the link,
+    # and waits for a human to POST /start.
+    auto_restart: false
+    auto_restart_backoff: 120
     max_auto_restarts: 0
 
 # Started only while the VPN is RUNNING, stopped the moment it isn't.

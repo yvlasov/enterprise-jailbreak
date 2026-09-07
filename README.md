@@ -10,6 +10,123 @@ proxies whose lifetime is bound to the tunnel.
 | 1080 | Dante SOCKS5 | only while the VPN is `RUNNING` |
 | 8888 | tinyproxy HTTP `CONNECT` | only while the VPN is `RUNNING` |
 
+## Requirements the container must be given
+
+VPN clients need more than `NET_ADMIN`. Missing any of these produces a failure
+that looks like a network or gateway fault rather than a container permission:
+
+| Requirement | Why | Symptom when missing |
+|---|---|---|
+| `security_opt: ["systempaths=unconfined"]` | Docker mounts `/proc/sys` read-only; the client sets per-interface sysctls on its tunnel device | Auth succeeds, tunnel connects, device is created — then `Tunnel error: IO Error: Read-only file system (os error 30)` and everything is torn down |
+| `devices: [/dev/net/tun]` (CheckPoint) | snx-rs creates `snx-tun` | Tunnel cannot be created after auth |
+| `devices: [/dev/ppp]` (FortiClient) | openfortivpn drives pppd | pppd fails to start |
+| `cap_add: [NET_ADMIN]` | address and route configuration | Device created but unconfigurable |
+
+The entrypoint checks `/proc/sys` at startup and prints a warning naming the
+fix, so this fails loudly at boot instead of thirty seconds into a connect.
+
+`systempaths=unconfined` is much narrower than `privileged: true` — it removes
+Docker's default masked and read-only `/proc` paths and nothing else.
+
+## Rate limits on enterprise infrastructure
+
+Every `POST /start` is a real authentication against production corporate
+infrastructure. Two independent limits sit in front of it, and both punish
+retries rather than mistakes.
+
+**Network layer — the VPN gateway.** Gateways count connection attempts per
+source IP as DDoS protection and will temporarily block an IP that exceeds the
+threshold. A block does not announce itself: it surfaces as
+`tcp connect error: deadline has elapsed`, or as authentication succeeding and
+then the tunnel dying with `unexpected EOF` a few seconds later. Both are
+indistinguishable from a broken client, which makes it very easy to "debug" a
+problem that is only the block, generating more attempts and extending it.
+Recovery is time-based — typically minutes to an hour. Nothing you change on
+this side speeds it up.
+
+**Identity layer — AD / MFA.** Failed OTP or password attempts count toward
+account lockout policy. A locked account also looks like a broken VPN client,
+and clears on the policy's timer or a helpdesk call. Never test with made-up
+OTPs: a wrong code is a failed authentication against your real account, not a
+harmless dry run.
+
+Consequences for how this image behaves:
+
+- **Nothing retries automatically.** `auto_restart` is off in both templates. A
+  dropped tunnel tears down locally and waits for a human.
+- **Nothing probes the gateway.** No pre-flight reachability check runs before
+  a dial; the only gateway contact is the single connection you asked for.
+  `/opt/vpn/gateway-check.sh` exists for manual use and is never called.
+- **Health checks target the internal network** (`*_VPN_HEALTH_IP`), not the
+  gateway, so a healthy tunnel is verified without touching the front door.
+
+When debugging a connection that will not come up:
+
+1. Change one variable per attempt — each attempt costs an OTP and an entry in
+   someone's rate-limit counter.
+2. Wait between attempts. If two in a row fail at the network layer, stop and
+   wait before concluding anything; measurements taken while blocked are
+   worthless and actively misleading.
+3. Check reachability by hand rather than in a loop:
+   `docker exec <container> /opt/vpn/gateway-check.sh`
+4. Read `/run/snx-daemon.log` — a failure that reaches `Authentication OK,
+   session id: …` proves your credentials, login type, and gateway are fine,
+   and narrows the problem to the tunnel phase.
+
+### Recognising a throttled or session-exhausted gateway
+
+These signatures mean the gateway took your credentials and then refused the
+session. They are not client faults, and retrying makes them worse:
+
+```
+Authentication OK, session id: …
+… ~21.5s later …
+Challenge code error: unexpected EOF
+```
+
+```
+Tunnel connected
+Created tun device: …
+… ~10s later …
+Tunnel error: error sending request for url (https://<gateway>/clients/)
+Cleaning up SSL tunnel
+```
+
+Two details make these recognisable rather than mysterious:
+
+- **The delay is constant.** Repeated occurrences land within milliseconds of
+  each other across different builds and hours apart. Nothing in this project
+  has a timeout of that length — a fixed interval you cannot find in your own
+  code is a remote timeout.
+- **Authentication keeps working.** TCP, TLS, the OTP and the password all
+  succeed every time; only session establishment fails. Plain connection
+  throttling would refuse TCP instead, so this looks more like a cap on
+  concurrent sessions per user than on connection rate.
+
+Why sessions accumulate: every attempt is issued a session id. When the tunnel
+then fails, the client tries to sign out through the *same* endpoint that is
+already timing out, so the session is likely never released and expires only on
+the gateway's own schedule. A burst of attempts can therefore lock you out for
+a while even though each one authenticated successfully.
+
+The fix is to stop, not to change something. Wait at least 30 minutes, then
+make a single attempt. If it succeeds, keep subsequent attempts spaced.
+
+Confirm it is the gateway and not your setup by running the same connection by
+hand, outside this tool, in the same container:
+
+```bash
+docker exec -it <container> snxctl connect      # CheckPoint
+```
+
+If the manual connection fails the same way, the automation is not involved.
+That single check is worth doing before changing any configuration — it costs
+one OTP and eliminates the entire client side.
+
+If you enable `auto_restart` for a gateway you know tolerates it, keep
+`max_auto_restarts` small and the backoff long. An uncapped reconnect loop is
+the single fastest way to get an IP blocked.
+
 ## Tunnel-gated proxies
 
 Dante and tinyproxy are supervised by ProcWatch, not started by the entrypoint.
@@ -37,12 +154,25 @@ STOPPED ──► RESETTING ──► STARTING ──► LINKING ──► RUNNI
   interface once at startup, so a redial that recreates the device needs a
   restart.
 
-Unattended re-dial needs a credential no human has to type. FortiClient can't
-have one (the MFA push must be approved on a phone). CheckPoint can, if you hold
-the TOTP seed — see `CHECKPOINT_VPN_TOTP_SECRET` below.
+**Nothing re-dials automatically.** A dropped tunnel stops the proxies, resets
+the link, and waits for a human to `POST /start`. VPN gateways count connection
+attempts per source IP as part of their DDoS protection, and an automatic
+reconnect loop is the pattern that gets an IP temporarily blocked — which then
+looks exactly like a broken client. `auto_restart` exists in the config and is
+off; turning it on is a deliberate choice about a gateway you know tolerates it.
+
+Unattended re-dial also needs a credential no human types. FortiClient cannot
+have one (the MFA push must be approved on a phone). CheckPoint can, with the
+TOTP seed in `CHECKPOINT_VPN_TOTP_SECRET` — but that only supplies the OTP, it
+does not make automatic reconnection a good idea.
+
+`/opt/vpn/gateway-check.sh` reports whether the gateway is accepting TCP. It is
+manual only — nothing in the image calls it, deliberately.
 
 Related projects:
 - [yvlasov/forti-cookie](https://github.com/yvlasov/forti-cookie) — Playwright/Chromium container that extracts the FortiGate SVPNCOOKIE
+
+Release history and the problems each version fixed: [`CHANGES.md`](CHANGES.md).
 
 ## Project structure
 
@@ -53,6 +183,7 @@ enterprise-jailbreak/
 ├── docker-compose.yml
 ├── .env.example
 ├── entrypoint.sh
+├── CHANGES.md                       # release history
 ├── procwatch/                       # ProcWatch — VPN process watchdog (API + web UI)
 ├── tests/                           # smoke.py (no Docker) + e2e.sh (real image) — see tests/README.md
 ├── scripts/
@@ -221,10 +352,10 @@ proc:
     interval: 30
     consecutive_failures: 3
     session_ttl: 0
-    on_degraded: reset                    # reset | stop | none
-    auto_restart: true                    # acts only when a TOTP seed is present
-    auto_restart_backoff: 60
-    max_auto_restarts: 0                  # 0 = unlimited
+    on_degraded: reset                    # local teardown only — never dials
+    auto_restart: false                   # no unattended reconnects (see above)
+    auto_restart_backoff: 120
+    max_auto_restarts: 0
 
 proxies:                                  # started only while state is RUNNING
   - name: dante
@@ -253,8 +384,12 @@ Set `START_PROXIES=0` to run the VPN without any proxies.
 Web UI and API at `http://localhost:8080`.
 
 ```bash
-# CheckPoint: OTP from Indeed app is passed as arg
-curl -X POST http://localhost:8080/start -d '{"arg": "123456"}'
+# CheckPoint: OTP from Indeed app is passed as arg.
+# curl's -d defaults to form-urlencoded, so the JSON form needs the header —
+# though /start accepts a bare token too, which is easier to type.
+curl -X POST http://localhost:8080/start -d '123456'
+curl -X POST http://localhost:8080/start \
+     -H 'Content-Type: application/json' -d '{"arg": "123456"}'
 
 # CheckPoint with CHECKPOINT_VPN_TOTP_SECRET set — no arg needed
 curl -X POST http://localhost:8080/start

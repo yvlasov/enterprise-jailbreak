@@ -22,6 +22,7 @@ procwatch/
 | Method | Path        | Body                   | Description                        |
 |--------|-------------|------------------------|------------------------------------|
 | POST   | `/start`    | `{"arg": "123456"}`    | Start process; arg injected as env |
+|        |             | `arg=123456` / `123456` | …also accepted, so `curl -d` works without a Content-Type header |
 | POST   | `/stop`     | —                      | Stop process                       |
 | POST   | `/restart`  | `{"arg": "123456"}`    | Stop then start                    |
 | GET    | `/status`   | —                      | Full state JSON                    |
