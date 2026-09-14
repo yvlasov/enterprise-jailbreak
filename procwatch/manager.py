@@ -45,6 +45,16 @@ _SECRET_ENV_VARS = (
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
+# Lines the web UI does not need. The VPN client's own debug tracing and its
+# repeated certificate warning drown out the few lines that matter.
+_NOISE_RE = re.compile(
+    r"(\bDEBUG\b|\bTRACE\b|Disabling all certificate checks)"
+)
+
+
+def is_noise(line: str) -> bool:
+    return bool(_NOISE_RE.search(line))
+
 
 def strip_ansi(text: str) -> str:
     """Colour codes from snx-rs/openfortivpn render as garbage in the web UI."""
@@ -160,9 +170,10 @@ async def _run_command(
             assert proc.stdout is not None
             async for raw in proc.stdout:
                 line = redact(raw.decode(errors="replace"))
-                lines.append(line)
-                if on_line:
-                    on_line(line)
+                if not is_noise(line):
+                    lines.append(line)
+                    if on_line:
+                        on_line(line)
                 if ready_match in line:
                     return "ready"
                 if failure_match and failure_match in line:
@@ -197,6 +208,8 @@ async def _run_command(
     async def read_stream(stream: asyncio.StreamReader, dest: list[str], prefix: str = ""):
         async for raw in stream:
             line = redact(raw.decode(errors="replace"))
+            if is_noise(line):
+                continue
             dest.append(line)
             if on_line:
                 on_line(prefix + line)

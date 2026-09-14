@@ -570,6 +570,7 @@
 const POLL_INTERVAL = 5000;
 let openAccordions = new Set();
 let lastData = null;
+let argRequired = false;
 let liveSource = null;
 
 // ── live output stream ────────────────────────────────────────────────────────
@@ -626,10 +627,24 @@ function flashPoll(ok) {
 setInterval(poll, POLL_INTERVAL);
 poll();
 
+// Type the code and press Enter — no reaching for the mouse. The field is
+// cleared afterwards because these codes are single-use.
+document.getElementById('argInput').addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter') return;
+  e.preventDefault();
+  if (!document.getElementById('btnStart').disabled) doAction('start');
+});
+
 // ── render ────────────────────────────────────────────────────────────────────
 
 function render(data) {
   lastData = data;
+  argRequired = !!data.arg_required;
+
+  const argInput = document.getElementById('argInput');
+  argInput.placeholder = argRequired
+    ? 'required — 2FA code, then Enter to start'
+    : 'optional — 2FA code, token…';
 
   document.getElementById('procName').textContent = data.name;
 
@@ -734,11 +749,18 @@ function toggleAcc(key) {
 // ── actions ───────────────────────────────────────────────────────────────────
 
 async function doAction(action) {
+  const argEl = document.getElementById('argInput');
+  const arg = argEl.value.trim();
+
+  if (argRequired && action !== 'stop' && !arg) {
+    toast('WARNING: arg is required — enter the 2FA code first', 'err');
+    argEl.focus();
+    return;
+  }
+
   const btn = document.getElementById('btn' + capitalize(action));
   btn.disabled = true;
   btn.classList.add('loading');
-
-  const arg = document.getElementById('argInput').value.trim();
 
   try {
     if (action === 'start' || action === 'restart') startLiveStream();
@@ -754,7 +776,8 @@ async function doAction(action) {
       action + (data.ok ? ' ✓' : ' ✗ rc=' + data.returncode),
       data.ok ? 'ok' : 'err'
     );
-    // open the matching accordion
+    // Single-use codes: never leave one sitting in the field.
+    if (action !== 'stop') argEl.value = '';
     openAccordions.add(action === 'restart' ? 'start' : action);
     await poll();
   } catch(e) {

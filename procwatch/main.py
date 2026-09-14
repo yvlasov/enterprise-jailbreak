@@ -57,6 +57,7 @@ class StatusResponse(BaseModel):
     proxies: list[dict]
     link_probes: list[dict]
     auto_restarts: int
+    arg_required: bool
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
@@ -126,6 +127,7 @@ def _build_status() -> StatusResponse:
         proxies=st.proxies,
         link_probes=st.link_probes,
         auto_restarts=st.auto_restarts,
+        arg_required=cfg.proc.start.arg_required,
     )
 
 

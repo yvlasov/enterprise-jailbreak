@@ -8,6 +8,7 @@ proc:
 
   start:
     command: "/opt/vpn/vpn-start-forticlient.sh"
+    arg_required: __ARG_REQUIRED__          # no arg needed: MFA is a phone push
     timeout: -1                 # long-running client; readiness comes from the match
     ready_match: "Tunnel is up"
     failure_match: "ERROR:"

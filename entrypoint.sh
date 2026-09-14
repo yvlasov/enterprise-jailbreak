@@ -46,6 +46,8 @@ case "$VPN_TYPE" in
     VPN_DNS_PROBE="${CHECKPOINT_VPN_DNS_PROBE:-}"
     VPN_HEALTH_DNS="${CHECKPOINT_VPN_HEALTH_DNS:-}"
     VPN_HEALTH_CMD_OVERRIDE="${CHECKPOINT_VPN_HEALTH_CMD:-}"
+    # CheckPoint needs an OTP typed in, so the UI should insist on one.
+    ARG_REQUIRED="${ARG_REQUIRED:-true}"
     PROCWATCH_TEMPLATE=/config/procwatch-checkpoint.yaml
     # CHECKPOINT_VPN_DEBUG=1 turns everything up unless a level was set by hand
     # info by default so the web UI always shows the connection story;
@@ -109,6 +111,8 @@ CONF
     VPN_DNS_PROBE="${FORTI_VPN_DNS_PROBE:-}"
     VPN_HEALTH_DNS="${FORTI_VPN_HEALTH_DNS:-}"
     VPN_HEALTH_CMD_OVERRIDE="${FORTI_VPN_HEALTH_CMD:-}"
+    # FortiClient takes no arg: the MFA push is approved on a phone.
+    ARG_REQUIRED="${ARG_REQUIRED:-false}"
     PROCWATCH_TEMPLATE=/config/procwatch-forticlient.yaml
     ;;
 
@@ -147,6 +151,7 @@ fi
 # ProcWatch: iface, health target, and the DNS readiness probe. With no probe
 # host configured, drop that probe rather than blocking the link on it.
 sed -e "s|__VPN_HEALTH_CMD__|${VPN_HEALTH_CMD}|g" \
+    -e "s/__ARG_REQUIRED__/${ARG_REQUIRED}/g" \
     -e "s/__VPN_HEALTH_IP__/${VPN_HEALTH_IP}/g" \
     -e "s/__VPN_IFACE__/${VPN_IFACE}/g" \
     "$PROCWATCH_TEMPLATE" > /run/procwatch.yaml

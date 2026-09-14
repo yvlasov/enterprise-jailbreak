@@ -9,6 +9,7 @@ proc:
   start:
     command: "/opt/vpn/vpn-start-checkpoint.sh"
     arg_env: "CHECKPOINT_VPN_OTP"
+    arg_required: __ARG_REQUIRED__          # UI refuses to start with an empty arg
     totp_secret_env: "CHECKPOINT_VPN_TOTP_SECRET"   # set it and re-dial goes unattended
     timeout: 180                # gateway negotiation can outlast the old 120s
     ready_match: "Connected since"

@@ -32,12 +32,9 @@ proc snx_output {} {
 proc die {msg} {
     global debug
     puts stderr "ERROR: $msg"
-    catch {exec tail -n 40 /run/snx-daemon.log} daemon
-    if {[info exists daemon] && [string trim $daemon] ne ""} {
-        puts stderr "--- snx-rs daemon log (last 40 lines) ---"
-        puts stderr $daemon
-        puts stderr "-----------------------------------------"
-    }
+    # The daemon log is not echoed here: it is long, mostly tracing, and the UI
+    # is not the place for it. Read it directly when needed:
+    #   docker exec <container> cat /run/snx-daemon.log
     if {$debug} {
         puts stderr "debug: byte-level transcript in /run/vpn-session.log"
     }
@@ -45,7 +42,7 @@ proc die {msg} {
 }
 
 if {![info exists env(CHECKPOINT_VPN_OTP)] || $env(CHECKPOINT_VPN_OTP) eq ""} {
-    puts stderr "ERROR: no OTP supplied — POST /start {\"arg\": \"123456\"} or set CHECKPOINT_VPN_TOTP_SECRET"
+    puts stderr "ERROR: no OTP supplied — set CHECKPOINT_VPN_OTP"
     exit 1
 }
 if {![info exists env(CHECKPOINT_VPN_PASSWORD)] || $env(CHECKPOINT_VPN_PASSWORD) eq ""} {

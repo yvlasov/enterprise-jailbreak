@@ -14,6 +14,7 @@ class ResetConfig(BaseModel):
 class StartConfig(BaseModel):
     command: str
     arg_env: Optional[str] = None          # env var name to inject user-supplied arg
+    arg_required: bool = False             # UI refuses to start with an empty arg
     totp_secret_env: Optional[str] = None  # env var holding a TOTP seed; arg generated from it
     timeout: int = 30                       # seconds to wait for ready/failure signal
     ready_match: Optional[str] = None      # stdout/stderr substring → link probes
