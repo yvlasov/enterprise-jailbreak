@@ -39,7 +39,7 @@ case "${1:-}" in
     ;;
   *)
     echo "usage: $0 apply|clear" >&2
-    exit 0
+    exit 2
     ;;
 esac
 

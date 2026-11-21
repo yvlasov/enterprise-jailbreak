@@ -9,29 +9,30 @@ process, plus any number of proxies whose lifetime is bound to it.
 procwatch/
 ├── main.py           # FastAPI app + endpoints
 ├── manager.py        # state machine, health loop, subprocess management
+├── gateway.py        # dial-contact budget (CheckPoint corporate gateways)
 ├── config.py         # Pydantic config model + loader
 ├── templates/
 │   └── index.html    # dark web UI (vanilla JS, no build step)
-├── config.yaml       # example config — copy and edit per container
-├── Dockerfile
 └── requirements.txt
 ```
 
 ## API
 
-| Method | Path        | Body                   | Description                        |
-|--------|-------------|------------------------|------------------------------------|
-| POST   | `/start`    | `{"arg": "123456"}`    | Start process; arg injected as env |
-|        |             | `arg=123456` / `123456` | …also accepted, so `curl -d` works without a Content-Type header |
-| POST   | `/stop`     | —                      | Stop process                       |
-| POST   | `/restart`  | `{"arg": "123456"}`    | Stop then start                    |
-| GET    | `/status`   | —                      | Full state JSON                    |
-| GET    | `/health`   | —                      | 200 if RUNNING, 503 otherwise      |
-| GET    | `/`         | —                      | Web UI                             |
-| GET    | `/proxy.pac`| file:/config/proxy.pac | Proxy Auto Config script           |
-| GET    | `/proxies`  | —                      | Proxy state, restarts, last error  |
-| GET    | `/alive`    | —                      | 200 whenever ProcWatch is serving  |
-| GET    | `/output/tail` | —                   | Recent output from a long-running proc |
+The canonical API reference is in the project [README](../README.md#procwatch-api).
+Key endpoints:
+
+| Method | Path | Description |
+|---|---|---|
+| POST | `/start` | Start process; arg injected as env var |
+| POST | `/stop` | Stop process (teardown: proxies → stop cmd → kill) |
+| POST | `/restart` | Stop then start |
+| GET | `/status` | Full state JSON |
+| GET | `/health` | 200 if RUNNING + both proxies listening; 503 otherwise |
+| GET | `/alive` | 200 whenever ProcWatch is serving |
+| GET | `/proxies` | Proxy state, restarts, last error |
+| POST | `/proxies/{name}/restart` | Kill + restart one proxy |
+| GET | `/output/tail` | Recent output from a long-running proc |
+| GET | `/output/stream` | Live SSE output stream |
 
 `/health` is readiness — 200 only when the process is `RUNNING` *and* every proxy
 is accepting connections. `/alive` is liveness, for the container healthcheck.
@@ -40,19 +41,45 @@ is accepting connections. `/alive` is liveness, for the container healthcheck.
 
 ```
 STOPPED → RESETTING → STARTING → LINKING → RUNNING → DEGRADED
-                          ↓          ↓                   ↓
-                       FAILED     FAILED         proxies stopped,
-                                                 on_degraded runs
+                           ↓          ↓                   ↓
+                        FAILED     FAILED         proxies stopped,
+                                                  on_degraded runs
 ```
 
 - `RESETTING` — the optional `reset` command, run before every start so the
   managed resource always begins from a known state.
 - `LINKING` — `ready_match` fired, but the proxies wait here until every
   `link.ready_probes` entry exits 0. Timing out means `FAILED`.
-- `DEGRADED` — proxies are stopped first, then `health.on_degraded` runs. If
-  `auto_restart` is set *and* no human-supplied arg is required (either
-  `arg_env` is unset, or `totp_secret_env` names a seed), a re-dial is scheduled
-  with linear backoff.
+- `RUNNING → DEGRADED` — after **2** consecutive health misses the proxies
+  stop (state stays `RUNNING`). After `consecutive_failures` misses (shipped
+  templates: **3**) the state becomes `DEGRADED` and `on_degraded` runs
+  (templates ship `stop`, which tears down the tunnel).
+- `STOPPING` — transient state while the stop ladder runs.
+
+### Recovery: health OK after DEGRADED
+
+When health turns OK again after being degraded, the `on_healthy` hook runs
+(reloads dnsmasq), then proxies are restarted. They are always started fresh,
+never resumed.
+
+## Gateway budget (CheckPoint)
+
+When `GATEWAY_STATE_FILE` is set, dial attempts are paced as enforced state,
+persisted to a bind-mounted volume so a `docker compose restart` cannot wipe
+a running cooldown. Class-driven:
+
+| Class | Behavior | Default |
+|---|---|---|
+| `ipc` | Local daemon bounce — flat cooldown, no escalation | 30 s |
+| `auth` | Account lockout risk — flat double-base | 120 s |
+| `noanswer` | Rate-limit block appearance — exponential | 60 s → ×2 → 900 s |
+| `link` | Tunnel death — exponential | 60 s → ×2 → 900 s |
+| `client` | Unknown failure — exponential | 60 s → ×2 → 900 s |
+
+`POST /start|/restart` inside cooldown → HTTP 429 + `retry_after`; `/status`
+gains `gateway` with the budget snapshot; the UI disables Start/Restart with
+a live countdown. OTP reuse inside `GATEWAY_OTP_REUSE_WINDOW` (default 90 s)
+is refused with `rc 76`.
 
 ## Config reference
 
@@ -67,6 +94,7 @@ proc:
   start:
     command: "/path/to/start.sh"
     arg_env: "MY_ARG"        # env var name for user-supplied arg (TOTP etc.)
+    arg_required: false      # UI + start() refuse to dial without arg or totp_secret_env
     totp_secret_env: "MY_SEED"  # generate arg from this TOTP seed when none given
     timeout: 30              # seconds; -1 if process is long-running and match-based
     ready_match: "ready"     # stdout/stderr substring → RUNNING (omit = rely on exit code)
@@ -85,14 +113,15 @@ proc:
     consecutive_failures: 3
     session_ttl: 7200        # 0 = disabled
     on_degraded: reset       # reset | stop | none
+    on_healthy: "/path/to/hook.sh"  # runs before link gate on dial, on recovery
     auto_restart: false      # unattended re-dial (needs no arg, or a TOTP seed)
     auto_restart_backoff: 60
     max_auto_restarts: 0     # 0 = unlimited
 
   link:
-    iface: "tun0"
     timeout: 60              # seconds for all probes to pass
     probe_interval: 2
+    probe_timeout: 10        # per-probe cap; probes exceeding this are killed
     ready_probes:            # all must exit 0 before proxies may start
       - "ping -c1 -W2 10.0.0.1"
 

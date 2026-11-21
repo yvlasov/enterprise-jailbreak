@@ -10,7 +10,7 @@ help:
 	@echo "Usage:"
 	@echo "  make build            Build the enterprise-jailbreak Docker image ($(IMAGE):$(VERSION))"
 	@echo "  make publish          Build and publish $(IMAGE):$(VERSION) and :latest on Docker Hub"
-	@echo "  make test             Run the ProcWatch state-machine smoke tests (no Docker needed)"
+	@echo "  make test             Run the ProcWatch smoke + gateway tests (no Docker needed)"
 	@echo "  make test-e2e         Run the end-to-end container tests (builds the image first)"
 	@echo "  make test-ladder      Run the gateway contact ladder tests (needs Docker)"
 	@echo "  make run-checkpoint   Run with CheckPoint VPN (requires .env + secrets/checkpoint_vpn_password.txt)"

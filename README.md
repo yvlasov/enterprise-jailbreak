@@ -135,9 +135,13 @@ If the manual connection fails the same way, the automation is not involved.
 That single check is worth doing before changing any configuration — it costs
 one OTP and eliminates the entire client side.
 
-If you enable `auto_restart` for a gateway you know tolerates it, keep
-`max_auto_restarts` small and the backoff long. An uncapped reconnect loop is
-the single fastest way to get an IP blocked.
+`auto_restart` is off in both shipped templates. If you enable it for a
+gateway you know tolerates it, keep `max_auto_restarts` small and the backoff
+long. An uncapped reconnect loop is the single fastest way to get an IP
+blocked. Unattended re-dial also needs a credential no human types: FortiClient
+cannot have one (the MFA push must be approved on a phone). CheckPoint can,
+with the TOTP seed in `CHECKPOINT_VPN_TOTP_SECRET` — but that only supplies
+the OTP, it does not make automatic reconnection a good idea.
 
 ### Stuck daemons and the session-clear ladder
 
@@ -197,9 +201,14 @@ STOPPED ──► RESETTING ──► STARTING ──► LINKING ──► RUNNI
                                           proxies DOWN
 ```
 
-- **RESETTING** — `vpn-reset-<type>.sh` runs before *every* start: kills leftover
-  clients, removes the tunnel device, flushes its routes, restores
-  `/etc/resolv.conf`, clears the DNS overlay and stale pid files. Idempotent.
+- **RESETTING** — `vpn-reset-<type>.sh` runs before *every* start: FortiClient
+  kills leftover daemons (`pkill` on `openfortivpn`/`pppd`), removes the tunnel
+  device, flushes its routes, restores `/etc/resolv.conf`, clears the DNS
+  overlay and stale pid files. CheckPoint runs a session-clear ladder — best
+  effort `snxctl disconnect` (10 s), and when the daemon does not answer a
+  local bounce (`snx-daemon.sh restart`) — then removes the tunnel device,
+  flushes routes, restores `/etc/resolv.conf`, clears the DNS overlay and
+  stale pid files. Idempotent.
 - **LINKING** — the tunnel device existing is not the same as the tunnel working.
   Proxies wait until every `ready_probes` entry passes: device, routes, ping,
   and (FortiClient only, when `FORTI_VPN_DNS_PROBE` is set) internal DNS resolution.
@@ -217,10 +226,7 @@ reconnect loop is the pattern that gets an IP temporarily blocked — which then
 looks exactly like a broken client. `auto_restart` exists in the config and is
 off; turning it on is a deliberate choice about a gateway you know tolerates it.
 
-Unattended re-dial also needs a credential no human types. FortiClient cannot
-have one (the MFA push must be approved on a phone). CheckPoint can, with the
-TOTP seed in `CHECKPOINT_VPN_TOTP_SECRET` — but that only supplies the OTP, it
-does not make automatic reconnection a good idea.
+
 
 `/opt/vpn/gateway-check.sh` reports whether the gateway is accepting TCP. It is
 manual only — nothing in the image calls it, deliberately.
@@ -241,19 +247,40 @@ enterprise-jailbreak/
 ├── entrypoint.sh
 ├── CHANGES.md                       # release history
 ├── procwatch/                       # ProcWatch — VPN process watchdog (API + web UI)
-├── tests/                           # smoke.py (no Docker) + e2e.sh (real image) — see tests/README.md
+│   ├── main.py                      # FastAPI app + endpoints
+│   ├── manager.py                   # state machine, health loop, subprocess mgmt
+│   ├── gateway.py                   # dial-contact budget (CheckPoint)
+│   ├── config.py                    # Pydantic config model + loader
+│   └── templates/
+│       └── index.html               # dark web UI
+├── tests/                           # see tests/README.md
+│   ├── smoke.py                     # state machine, no Docker
+│   ├── gateway.py                   # budget unit tests, no Docker
+│   ├── e2e.sh                       # real image, stub tunnel
+│   ├── ladder.sh                    # reset ladder, needs Docker
+│   ├── fixtures/
+│   │   └── procwatch-stub.yaml      # stub tunnel config for e2e
+│   └── __pycache__/
 ├── scripts/
-│   ├── vpn-start-checkpoint.sh
+│   ├── vpn-start-checkpoint.sh      # expect-based, interactive OTP/password
 │   ├── vpn-stop-checkpoint.sh
 │   ├── vpn-reset-checkpoint.sh      # idempotent teardown, runs before every start
 │   ├── vpn-start-forticlient.sh     # runs forti-cookie via host Docker, then openfortivpn
 │   ├── vpn-stop-forticlient.sh
 │   ├── vpn-reset-forticlient.sh
 │   ├── reset-common.sh              # resolv.conf + pid file cleanup shared by both
-│   └── dns-overlay.sh               # per-VPN dnsmasq servers, re-read on SIGHUP
+│   ├── dns-overlay.sh               # per-VPN dnsmasq servers, re-read on SIGHUP
+│   ├── dns-probe.sh                 # multi-round DNS health probe
+│   ├── gateway-check.sh             # manual TCP reachability check
+│   ├── gateway-measure.sh           # manual gateway SYN counting
+│   ├── snx-daemon.sh                # snx-rs daemon lifecycle wrapper
+│   ├── checkpoint-session-clear.sh  # quiet session release
+│   ├── tunnel-diagnose.sh           # tunnel diagnostics
+│   └── proxy-run.sh                 # proxy supervisor loop (TERM/INT forwarding)
 └── config/                          # static templates — safe to mount :ro
     ├── dnsmasq.conf
     ├── danted.conf
+    ├── tinyproxy.conf
     ├── procwatch-checkpoint.yaml
     ├── procwatch-forticlient.yaml
     └── proxy.pac                    # optional — served at http://localhost:8080/proxy.pac
@@ -398,9 +425,15 @@ and must run on the host daemon.
 
 Templates live in `/config/procwatch-checkpoint.yaml` and
 `/config/procwatch-forticlient.yaml`. At startup the active template is rendered
-to `/run/procwatch.yaml` with `__VPN_HEALTH_IP__` and `__VPN_IFACE__`
-substituted; the `getent hosts __VPN_DNS_PROBE__` probe (FortiClient only) is
-either filled in from `FORTI_VPN_DNS_PROBE` or dropped when that variable is unset.
+to `/run/procwatch.yaml` with the following tokens substituted:
+
+| Token | Substituted from | Profiles |
+|---|---|---|
+| `__ARG_REQUIRED__` | `ARG_REQUIRED` env var | CheckPoint (default `true`) |
+| `__VPN_HEALTH_IP__` | `*_VPN_HEALTH_IP` | both |
+| `__VPN_IFACE__` | `*_VPN_IFACE` | both |
+| `__VPN_HEALTH_CMD__` | resolved health probe command | both |
+| `__VPN_DNS_PROBE__` | `FORTI_VPN_DNS_PROBE` (dropped if unset) | FortiClient only |
 
 Keys omitted from the templates take their schema defaults from
 `procwatch/config.py` — only deviations are listed. The schema rejects
@@ -416,6 +449,21 @@ Set `START_PROXIES=0` to run the VPN without any proxies.
 ## ProcWatch API
 
 Web UI and API at `http://localhost:8080`.
+
+| Method | Path | Success | Error codes | Notes |
+|---|---|---|---|---|
+| POST | `/start` | `200 ok` | `400` (bad JSON), `429` (gateway cooldown), `rc 75` (cooldown), `rc 76` (OTP reuse) | Accepts bare token, form-urlencoded, or JSON `{"arg": "..."}` |
+| POST | `/stop` | `200 ok` | — | Stops proxies, runs stop command, kills client |
+| POST | `/restart` | `200 ok` | `429` (gateway cooldown), `rc 75`, `rc 76` | Stop then start |
+| GET | `/status` | `200` JSON | — | Fields: `state`, `uptime`, `ttl_remaining`, `last_health_check_ago`, `last_health_ok`, `consecutive_failures`, `action_logs`, `proxies[]`, `link_probes[]`, `auto_restarts`, `arg_required`, `gateway` |
+| GET | `/health` | `200` JSON | `503` | Readiness: RUNNING + both proxies listening |
+| GET | `/alive` | `200` JSON | — | Liveness: ProcWatch is serving |
+| GET | `/proxies` | `200` JSON | — | Proxy state, restarts, last error |
+| POST | `/proxies/{name}/restart` | `200` JSON | `404` (unknown proxy), `409` (not RUNNING), `500` (failed to come back) | Kill + restart one proxy |
+| GET | `/output/tail` | `200` JSON | — | Recent VPN client output (post-ready-match) |
+| GET | `/output/stream` | `200` SSE | — | Live output stream (SSE, terminates with `[DONE]`) |
+| GET | `/proxy.pac` | `200` PAC | `404` | Proxy Auto Config (file must exist) |
+| GET | `/` | `200` HTML | — | Web UI |
 
 ```bash
 # CheckPoint: OTP from Indeed app is passed as arg.
@@ -434,6 +482,7 @@ curl http://localhost:8080/proxies        # proxy state, restarts, last error
 curl http://localhost:8080/health         # 200 = VPN up AND both proxies listening
 curl http://localhost:8080/alive          # 200 whenever ProcWatch is serving
 curl http://localhost:8080/output/tail    # recent VPN client output
+curl http://localhost:8080/output/stream  # live SSE output
 ```
 
 The Docker `HEALTHCHECK` uses `/alive`, not `/health` — a container waiting for
@@ -461,11 +510,11 @@ your own PAC file — keep the real one private.
 
 Point browsers or OS network settings to `http://<container-ip>:8080/proxy.pac`.
 
-`CHECKPOINT_VPN_PASSWORD` is the AD domain password — provided in plain text,
-base64-encoded automatically by the entrypoint before writing `snx-rs.conf`.
-The OTP is supplied per-call via the `arg` field and injected as `CHECKPOINT_VPN_OTP`.
-
-Set `START_DANTE=0` to skip starting Dante automatically.
+`CHECKPOINT_VPN_PASSWORD` is the AD domain password — supplied interactively
+at the `Domain Password:` prompt by the expect-based start script. Set
+`CHECKPOINT_VPN_PASSWORD_IN_CONFIG=true` (single-factor login types only) to
+write a base64-encoded copy into `snx-rs.conf` instead. The OTP is supplied
+per-call via the `arg` field and injected as `CHECKPOINT_VPN_OTP`.
 
 ## DNS
 
@@ -476,8 +525,10 @@ before the takeover.
 
 Tunnel resolvers are supplied through `VPN_DNS_SERVERS` / `VPN_DNS_ZONES` and
 written by `dns-overlay.sh` to `/run/dnsmasq-servers.conf` — dnsmasq re-reads
-that file on `SIGHUP`, unlike its main config. The overlay is applied when the
-VPN starts and cleared on reset.
+that file on `SIGHUP`, unlike its main config. The overlay is applied
+**before the link gate** (via the `on_healthy` hook in `manager._start_sequence`)
+and again on health recovery — so dnsmasq always knows the zone before any
+probe that resolves through it runs. Cleared on reset.
 
 ```bash
 VPN_DNS_SERVERS=10.0.0.10,10.0.0.11

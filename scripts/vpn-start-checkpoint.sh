@@ -76,7 +76,7 @@ set timeout  45
 # budget BEFORE this script ever runs. /opt/vpn/gateway-check.sh and
 # /opt/vpn/gateway-measure.sh exist for manual use only.
 puts "connecting to CheckPoint gateway..."
-if {$debug} { puts "debug: snx-rs log level [expr {[info exists env(CHECKPOINT_VPN_LOG_LEVEL)] ? $env(CHECKPOINT_VPN_LOG_LEVEL) : "warning"}]" }
+if {$debug} { puts "debug: snx-rs log level [expr {[info exists env(CHECKPOINT_VPN_LOG_LEVEL)] ? $env(CHECKPOINT_VPN_LOG_LEVEL) : "info"}]" }
 spawn snxctl connect
 
 # The gateway asks for the OTP first ("Additional authentication required"),

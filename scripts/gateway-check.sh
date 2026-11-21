@@ -16,7 +16,7 @@ TIMEOUT="${GATEWAY_CHECK_TIMEOUT:-8}"
 
 if [ -z "$HOST" ]; then
     echo "[gateway] no server configured — skipping reachability check"
-    exit 0
+    exit 2
 fi
 
 if timeout "$TIMEOUT" bash -c "echo > /dev/tcp/${HOST}/${PORT}" 2>/dev/null; then

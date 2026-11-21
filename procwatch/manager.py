@@ -347,7 +347,7 @@ class ProxyRunner:
             self._watch.cancel()
         await self._kill()
         # Report the truth, not the wish: a proxy that outlived every kill
-        # must not be shown as STOPPED (v0.9.3 field finding: orphaned
+        # must not be shown as STOPPED (v0.9.4 field finding: orphaned
         # daemons served client traffic under a STOPPED label for an hour).
         if await self._still_serving():
             self.state = ProxyState.FAILED

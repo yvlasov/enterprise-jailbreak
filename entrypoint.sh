@@ -13,7 +13,9 @@ PROXY_ALLOW_CIDR="${PROXY_ALLOW_CIDR:-127.0.0.1/32}"
 # ── DNS plumbing ────────────────────────────────────────────────────────────
 # dnsmasq becomes the container's resolver so Dante and tinyproxy resolve
 # internal names through the tunnel's servers. Snapshot Docker's resolver
-# first — dnsmasq uses it as upstream, and pointing it back at
+# first — it becomes /etc/resolv.conf.managed (the container's resolv.conf);
+# dnsmasq's upstream is set from UPSTREAM_DNS (default 8.8.8.8) in the
+# dnsmasq.conf template, not from the snapshot. Pointing dnsmasq back at
 # /etc/resolv.conf once we own that file would loop.
 [ -f /run/resolv.conf.orig ] || cp /etc/resolv.conf /run/resolv.conf.orig
 : > /run/dnsmasq-servers.conf
@@ -50,9 +52,8 @@ case "$VPN_TYPE" in
     # CheckPoint needs an OTP typed in, so the UI should insist on one.
     ARG_REQUIRED="${ARG_REQUIRED:-true}"
     PROCWATCH_TEMPLATE=/config/procwatch-checkpoint.yaml
-    # CHECKPOINT_VPN_DEBUG=1 turns everything up unless a level was set by hand
-    # info by default so the web UI always shows the connection story;
-    # CHECKPOINT_VPN_DEBUG=1 turns it up to debug.
+    # CHECKPOINT_VPN_DEBUG=1 turns log level up to debug.
+    # Default is info so the web UI always shows the connection story.
     _DEFAULT_LOG_LEVEL=info
     [ "${CHECKPOINT_VPN_DEBUG:-0}" = "1" ] && _DEFAULT_LOG_LEVEL=debug
 
@@ -152,7 +153,7 @@ elif [ -n "$VPN_HEALTH_DNS" ]; then
     # dns-probe.sh: up to 3 rounds until first OK — a single dropped UDP
     # query on a just-established tunnel must not black out the proxies.
     VPN_HEALTH_CMD="/opt/vpn/dns-probe.sh ${VPN_HEALTH_DNS} ${VPN_HEALTH_IP}"
-    echo "health probe: DNS ${VPN_HEALTH_DNS} @ ${VPN_HEALTH_IP} (3 rounds)"
+    echo "health probe: DNS ${VPN_HEALTH_DNS} @ ${VPN_HEALTH_IP} (${DNS_PROBE_ROUNDS:-3} rounds)"
 elif [ -n "$VPN_HEALTH_PORT" ]; then
     : "${VPN_HEALTH_IP:?${_HEALTH_IP_VAR} required — TCP mode connects to this IP:port}"
     VPN_HEALTH_CMD="timeout 4 bash -c 'echo > /dev/tcp/${VPN_HEALTH_IP}/${VPN_HEALTH_PORT}'"

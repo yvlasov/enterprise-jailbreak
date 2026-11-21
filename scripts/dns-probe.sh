@@ -13,7 +13,7 @@
 # means the probe only reports failure after ~6 queries spread over ~20 s —
 # real trouble still fails, blips don't.
 #
-# Budget: worst case ~23 s < the health loop's interval-1 timeout (29 s).
+# Budget: worst case ~26 s < the health loop's interval-1 timeout (29 s).
 # The link gate caps each probe at 10 s but re-runs it every 2 s for 60 s,
 # so the cap only trims an already-failing round.
 name="$1"

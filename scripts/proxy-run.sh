@@ -1,7 +1,8 @@
 #!/bin/bash
 # Keep a proxy running: launch it, and if it exits for any reason, wait and
-# launch it again. Killing the proxy from the UI is exactly this case — the
-# process dies, the loop notices, and five seconds later it is back.
+# launch it again. When the tunnel drops, ProcWatch stops the whole group;
+# when the UI restarts a proxy, ProcWatch kills and re-spawns it (the loop
+# only handles unexpected daemon crashes, not explicit stop/restart).
 #
 #   proxy-run.sh <name> <command> [args...]
 #

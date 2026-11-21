@@ -1,15 +1,28 @@
 # Changes
 
-Image tags are the unit of release; `docker-compose.yml` pins one.
+Image tags are the unit of release; dev compose tracks `:latest` (`make build`
+stamps `$(VERSION)` alongside `:latest`).
+
+## Unreleased (2026-11-21)
+
+Backlog audit fixes (working tree → committed; no image tag yet):
+
+- Lifecycle guards: `/start` during STOPPING is a no-op (BUG-05); a
+  FAILED-but-serving proxy is never re-spawned over the escaped daemon
+  (BUG-17); one unified teardown path — a failed dial now tears down too
+  (BUG-10); stop scripts delegate to the reset scripts.
+- Shutdown & starts: `shutdown()` cancels tasks and kills the client within
+  Docker's stop grace (BUG-24); proxy-run.sh answers TERM in milliseconds
+  (BUG-18); `arg_required` enforced in the API, not just the UI (CFG-07).
+- Config surface: compose uses `env_file` + anchor with per-service
+  `VPN_TYPE`; `.env.example` is the complete reference; `extra="forbid"`
+  rejects typo'd YAML keys; dead config keys removed; `PLATFORM` variable.
+- Docs: docker-run flags, cooldown/degrade/gateway-contact truth (DOC-01..04,
+  DOC-06..15); site-specific identifiers scrubbed — the health target is now
+  required with a clear error (DOC-05).
 
 ## v0.9.7 — health "flaps" were CONGESTION, not reconnects: tolerate both
 
-- Differential sampling (36× over 5 s: UDP both resolvers, TCP/53, snx-tun
-  rx counters) proved: probe misses land exactly on rx bursts
-  (100 KB–3.4 MB per 5 s) while the tunnel receives, the interface index
-  never changes and the daemon logs nothing. The snx-rs userspace tunnel
-  is one queue: under load, UDP DNS waits behind bulk data and blows the
-  probe timeout. The controller is NOT reconnecting.
 - `dns-probe.sh` fallback chain: UDP rounds → DNS-over-TCP query →
   bare TCP connect. A congested UDP path no longer reads as a dead
   tunnel; a dead path still fails every rung.
@@ -128,11 +141,30 @@ Image tags are the unit of release; `docker-compose.yml` pins one.
 - `scripts/gateway-measure.sh` (manual): per-verb gateway SYN counting to
   calibrate the budget from measurements instead of comments.
 - `make build`/`make publish` now stamp `$(VERSION)` (v0.9.1) alongside the
-  `latest` alias; compose files pin the stamped tag.
+  `latest` alias.
 - Timeouts realigned: `start.timeout` 180→150, `stop.timeout` 10→25.
 - New env: `GATEWAY_*` (documented in `.env.example`). The governor is
   enabled by the checkpoint entrypoint and disabled when
   `GATEWAY_STATE_FILE` is empty.
+
+## v0.7–v0.9.0 (unrecorded)
+
+These features landed without CHANGES entries. Each was verified present in
+the live codebase:
+
+- `on_healthy` hook — runs before the link gate on dial and on health recovery;
+  reloads dnsmasq so the resolvers follow the tunnel. (First documented in
+  v0.9.2's ordering fix, but the feature itself predates that entry.)
+- `arg_required` — config key + UI refusal of empty start args (manager-side
+  enforcement came later; see Unreleased).
+- `POST /proxies/{name}/restart` — kill + restart one proxy by name.
+- `GET /output/stream` — live SSE output stream.
+- `STOPPING` state — transient while the stop ladder runs.
+- `proxy-run.sh` — supervisor loop with TERM/INT forwarding (v0.9.4
+  documented the forwarding fix; the script itself predates that entry).
+- `CHECKPOINT_VPN_PASSWORD_IN_CONFIG` — write base64 password to
+  `snx-rs.conf` (single-factor login types only).
+- `tunnel-diagnose.sh` — tunnel diagnostics script.
 
 ## v0.6.1
 

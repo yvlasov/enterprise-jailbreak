@@ -23,7 +23,7 @@ proc:
     command: "/opt/vpn/vpn-stop-checkpoint.sh"
     timeout: 40               # disconnect 10s + daemon bounce (TERM grace 5s,
                               # SIGKILL, settle 4s) + local DNS teardown —
-                              # 25s truncated the bounce path (v0.9.2 field log)
+                              # 25s truncated the bounce path (v0.9.3 field log)
 
   # "the client says connected" is not "the tunnel is usable" — proxies wait for these.
   # The DNS proof is the health probe run DIRECTLY against the corporate
@@ -45,8 +45,9 @@ proc:
 
   health:
     command: "__VPN_HEALTH_CMD__"
-    # Run when health turns OK, before the proxies are (re)started: reloads
-    # dnsmasq so it picks up the tunnel's resolvers.
+    # Runs pre-link after a successful dial AND on health recovery:
+    # reloads dnsmasq so the resolvers follow the tunnel rather than the
+    # connect script's timing.
     on_healthy: "/opt/vpn/dns-overlay.sh apply"
     on_degraded: stop        # tear the tunnel down as soon as health fails
     # Never re-dial on our own. The gateway's DDoS protection counts connection

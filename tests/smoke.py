@@ -565,7 +565,7 @@ async def test_gateway_budget(flag: str):
 
 
 async def test_dns_prelink():
-    """v0.9.1 regression: the on_healthy hook must run BEFORE the link gate.
+    """v0.9.2 regression: the on_healthy hook must run BEFORE the link gate.
     The CheckPoint gate once included a probe that only passes after the
     hook's wiring — a healthy tunnel was torn down because the probe could
     never pass. Synthetic version: a link probe on a file only the hook

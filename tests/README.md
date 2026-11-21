@@ -1,17 +1,18 @@
 # Tests
 
-Two suites, deliberately layered: `smoke.py` checks the state machine in
-isolation and runs in seconds; `e2e.sh` checks the same behaviour against the
-real image with the real daemons. Neither needs VPN credentials or access to a
-corporate network — the tunnel is stubbed both times.
+Four suites, deliberately layered: `smoke.py` checks the state machine in
+isolation and runs in seconds; `gateway.py` exercises the budget state math;
+`e2e.sh` checks the same behaviour against the real image with a stubbed tunnel;
+`ladder.sh` tests the reset ladder against stub binaries. Neither needs VPN
+credentials or access to a corporate network — the tunnel is stubbed both times.
 
-| | `smoke.py` | `e2e.sh` |
-|---|---|---|
-| Needs Docker | no | yes |
-| Needs root / `NET_ADMIN` | no | yes (container only) |
-| Runtime | ~30s | ~2min |
-| Stub VPN | a shell command | a dummy network interface |
-| Stub proxy | `python -m http.server` | the real danted and tinyproxy |
+| | `smoke.py` | `gateway.py` | `e2e.sh` | `ladder.sh` |
+|---|---|---|---|---|
+| Needs Docker | no | no | yes | yes |
+| Needs root / `NET_ADMIN` | no | no | yes (container only) | yes (container only) |
+| Runtime | ~30s | <1s | ~2min | ~30s |
+| Stub VPN | a shell command | injected clock | dummy network interface | stub `snxctl`/`snx-rs` |
+| Stub proxy | `python -m http.server` | N/A (budget only) | real danted and tinyproxy | N/A |
 
 ## smoke.py — state machine
 
@@ -32,13 +33,42 @@ Covers:
 - **degrade** — health failures stop the proxies *first*, then run `on_degraded`
 - **link gate** — probes that never pass mean `FAILED` with the proxies still
   down, never a half-up tunnel with live proxies
+- **link probe tristate** — not-run probes are `ok=None`, distinct from `False` (ran, failed)
+- **link probe timeout** — `link.probe_timeout` caps each probe, not a hardcoded 10s
 - **TOTP** — the OTP is derived from a seed, and unattended re-dial is refused
   when no seed is available
 - **pipe drain** — a long-running client that writes more than 64K after its
-  ready match is not blocked by an undrained pipe (this one was a real bug: the
-  tunnel froze silently once the buffer filled)
+  ready match is not blocked by an undrained pipe
 - **auto-restart** — degrade → backoff → re-dial → RUNNING without a human
 - **redaction** — secrets never reach captured output
+- **gateway budget** — cooldown blocks dials, state survives process restarts,
+  ipc pacing, OTP reuse guard
+- **dns_prelink** — `on_healthy` hook runs before the link gate (wiring before validating)
+- **proxy double-start** — start over a running daemon is a no-op, stop really stops
+- **degrade stop uptime** — on_degraded stop clears uptime in DEGRADED
+- **link failure log** — start log rc matches FAILED, not the dial's rc 0
+- **session TTL** — TTL expiry runs the stop task, reference cleared after
+- **failure_match no hang** — long-running client with failure_match fails fast
+- **live buffer bounded** — proxy output doesn't grow the start live buffer
+- **start during stop** — /start during STOPPING is a no-op (rc 0)
+- **escaped proxy** — FAILED-but-serving proxy is not re-spawned over escaped daemon
+- **failed dial teardown** — stop command runs on failed dial
+- **link failure logs** — teardown stop command IS logged in action_logs
+- **teardown consistency** — logs and counters per path (stop zeroes, degrade preserves)
+- **shutdown** — cancels tasks, stops proxies, kills client, idempotent
+- **arg_required** — enforced in start() — no dial without arg or TOTP seed
+- **extra=forbid** — unknown config keys rejected with readable SystemExit
+
+## gateway.py — budget unit tests
+
+```bash
+.venv/bin/python tests/gateway.py
+```
+
+Covers: failure classification (`ipc`, `auth`, `noanswer`, `link`, `client`),
+dial spacing, failure-driven backoff (exponential, class-aware), IPC flat
+pacing, state persistence across process restart, OTP reuse window, env
+enablement toggle.
 
 ## e2e.sh — the real image
 
@@ -73,3 +103,43 @@ Check listening sockets **inside** the container, not on the host. With
 in the container, because Docker's forwarder accepts first and connects second —
 `nc -z` on the host will happily report a dead proxy as open. `e2e.sh` uses
 `docker exec … ss -ltn` for this reason.
+
+## ladder.sh — reset ladder
+
+```bash
+tests/ladder.sh              # against the current image
+BUILD=1 tests/ladder.sh      # build it first
+```
+
+Tests the reset ladder against stub `snxctl`/`snx-rs` binaries inside a running
+container: responsive daemon (one `snxctl disconnect`, no bounce), stuck daemon
+hanging (timeout → local daemon restart), stuck daemon answering error
+(timeout → local daemon restart). Verifies the ladder costs exactly one
+gateway call when the daemon is responsive, and falls back to local bounce
+when it is not.
+
+Overrides: `IMAGE`, `NAME`.
+
+## make test
+
+```bash
+make test        # smoke.py + gateway.py (no Docker)
+make test-e2e    # e2e.sh (builds image first)
+make test-ladder # ladder.sh (builds image first)
+```
+
+Host suite timings (macOS, 2026-11-21):
+
+| Suite | Real time |
+|---|---|
+| `make test` | ~55 s |
+| `make test-e2e` | ~2 min |
+| `make test-ladder` | ~30 s |
+
+## Stub-fixture divergence
+
+The e2e fixture uses a bare daemon (dummy interface + `sleep 3600`) rather than
+the real VPN client. This means `e2e.sh` doesn't exercise `proxy-run.sh`'s
+supervisor loop or the expect-based credential injection. This is tracked as
+CFG-05 / FEA-08 — the e2e tests the ProcWatch state machine and proxy lifecycle,
+not the VPN clients themselves.

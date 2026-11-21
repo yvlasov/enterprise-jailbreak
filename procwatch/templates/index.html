@@ -194,7 +194,8 @@
   .pill .port { color: var(--text-muted); }
 
   /* Colour follows the TCP port: green when the health check can connect to it,
-     red when it cannot. Click to kill the proxy — the supervisor restarts it. */
+     red when it cannot. Click to restart the proxy via ProcWatch (stop +
+     re-spawn). Manual restarts reset the ↻n counter and ignore max_restarts. */
   button.pill {
     font-family: var(--mono);
     cursor: pointer;
