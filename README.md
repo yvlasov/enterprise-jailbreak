@@ -28,7 +28,7 @@ fix, so this fails loudly at boot instead of thirty seconds into a connect.
 `systempaths=unconfined` is much narrower than `privileged: true` — it removes
 Docker's default masked and read-only `/proc` paths and nothing else.
 
-## Rate limits on enterprise infrastructure
+## Gateway rate limits
 
 Every `POST /start` is a real authentication against production corporate
 infrastructure. Two independent limits sit in front of it, and both punish
@@ -67,8 +67,7 @@ Consequences for how this image behaves:
 - **No automatic pre-flight probes.** No reachability check runs before
   a dial; the only gateway contact is the single connection you asked for
   (plus a disconnect if the daemon is already live — exact cost unmeasured).
-  `/opt/vpn/gateway-check.sh` and `/opt/vpn/gateway-measure.sh` exist for
-  manual use and are never called automatically.
+  Host-side measurement uses `tools/gateway-measure.sh`.
 - **Health checks target the internal network** (`*_VPN_HEALTH_IP`), not the
   gateway, so a healthy tunnel is verified without touching the front door.
 
@@ -115,33 +114,8 @@ Two details make these recognisable rather than mysterious:
   throttling would refuse TCP instead, so this looks more like a cap on
   concurrent sessions per user than on connection rate.
 
-Why sessions accumulate: every attempt is issued a session id. When the tunnel
-then fails, the client tries to sign out through the *same* endpoint that is
-already timing out, so the session is likely never released and expires only on
-the gateway's own schedule. A burst of attempts can therefore lock you out for
-a while even though each one authenticated successfully.
-
 The fix is to stop, not to change something. Wait at least 30 minutes, then
 make a single attempt. If it succeeds, keep subsequent attempts spaced.
-
-Confirm it is the gateway and not your setup by running the same connection by
-hand, outside this tool, in the same container:
-
-```bash
-docker exec -it <container> snxctl connect      # CheckPoint
-```
-
-If the manual connection fails the same way, the automation is not involved.
-That single check is worth doing before changing any configuration — it costs
-one OTP and eliminates the entire client side.
-
-`auto_restart` is off in both shipped templates. If you enable it for a
-gateway you know tolerates it, keep `max_auto_restarts` small and the backoff
-long. An uncapped reconnect loop is the single fastest way to get an IP
-blocked. Unattended re-dial also needs a credential no human types: FortiClient
-cannot have one (the MFA push must be approved on a phone). CheckPoint can,
-with the TOTP seed in `CHECKPOINT_VPN_TOTP_SECRET` — but that only supplies
-the OTP, it does not make automatic reconnection a good idea.
 
 ### Stuck daemons and the session-clear ladder
 
@@ -178,7 +152,7 @@ is the gap the gateway needs, not a punishment. Do not read the first `[ipc]`
 failure as corruption — wait for the countdown, dial once more, stop there.
 
 Measure what the gateway actually sees per verb — before changing any
-budget number — with `/opt/vpn/gateway-measure.sh` (manual, host side):
+budget number — with `tools/gateway-measure.sh` (manual, host side):
 `start`, `mark` around operations you perform by hand, `report`.
 
 ## Tunnel-gated proxies
@@ -219,16 +193,17 @@ STOPPED ──► RESETTING ──► STARTING ──► LINKING ──► RUNNI
   started fresh, never resumed: Dante binds its external interface once at
   startup, so a redial that recreates the device needs a restart.
 
-**Nothing re-dials automatically.** A dropped tunnel stops the proxies, resets
-the link, and waits for a human to `POST /start`. VPN gateways count connection
-attempts per source IP as part of their DDoS protection, and an automatic
-reconnect loop is the pattern that gets an IP temporarily blocked — which then
-looks exactly like a broken client. `auto_restart` exists in the config and is
-off; turning it on is a deliberate choice about a gateway you know tolerates it.
+## Diagnostics
 
+Three tools for troubleshooting — all manual, none called automatically.
 
+| Tool | Where | What | Usage |
+|---|---|---|---|
+| `gateway-check.sh` | in-image (`/opt/vpn/`) | TCP reachability to the VPN gateway | `docker exec <container> /opt/vpn/gateway-check.sh` |
+| `gateway-measure.sh` | host-side (`tools/`) | SYN counting to the gateway through a container | `NAME=<container> tools/gateway-measure.sh start [secs]` then `mark <label>` / `report` |
+| `tunnel-diagnose.sh` | in-image (`/opt/vpn/`) | Tunnel health sampling (RTT, DNS, retrans, cwnd) | `docker exec <container> /opt/vpn/tunnel-diagnose.sh run [seconds] [outdir]` then `summary <outdir>` |
 
-`/opt/vpn/gateway-check.sh` reports whether the gateway is accepting TCP. It is
+`gateway-check.sh` reports whether the gateway is accepting TCP. It is
 manual only — nothing in the image calls it, deliberately.
 
 Related projects:
@@ -271,12 +246,13 @@ enterprise-jailbreak/
 │   ├── reset-common.sh              # resolv.conf + pid file cleanup shared by both
 │   ├── dns-overlay.sh               # per-VPN dnsmasq servers, re-read on SIGHUP
 │   ├── dns-probe.sh                 # multi-round DNS health probe
-│   ├── gateway-check.sh             # manual TCP reachability check
-│   ├── gateway-measure.sh           # manual gateway SYN counting
+│   ├── gateway-check.sh             # in-image: manual TCP reachability check
 │   ├── snx-daemon.sh                # snx-rs daemon lifecycle wrapper
 │   ├── checkpoint-session-clear.sh  # quiet session release
-│   ├── tunnel-diagnose.sh           # tunnel diagnostics
+│   ├── tunnel-diagnose.sh           # in-container: tunnel diagnostics (run/summary)
 │   └── proxy-run.sh                 # proxy supervisor loop (TERM/INT forwarding)
+└── tools/
+    └── gateway-measure.sh           # host-side: gateway SYN counting (NAME=<container>)
 └── config/                          # static templates — safe to mount :ro
     ├── dnsmasq.conf
     ├── danted.conf
@@ -493,6 +469,10 @@ and ProcWatch redacts known secrets from all captured output, so the code you
 POST does not surface in `/status` or `/output/stream`. The API itself is still
 unauthenticated — keep 8080 off untrusted networks.
 
+> **SEC-01:** `CHECKPOINT_VPN_IGNORE_CERT` defaults to `true` because the
+> target gateway uses a self-signed cert. This disables TLS verification on the
+> control channel → MITM risk. Set `false` if your gateway has a trusted cert.
+
 ### Proxy Auto-Config (PAC)
 
 If `/config/proxy.pac` exists, ProcWatch serves it at `http://localhost:8080/proxy.pac`
@@ -502,6 +482,9 @@ Returns 404 if the file is absent.
 The bundled `config/proxy.pac` is a neutral catch-all (everything except loopback
 goes through the SOCKS5 proxy). If you need direct-access corporate zones, mount
 your own PAC file — keep the real one private.
+
+> **SEC-03:** corporate-zone PACs must be SOCKS-only (no `DIRECT` fallback) so
+> lookups never leak to the public path when proxies are down.
 
 ```bash
 # mount your PAC file
@@ -582,5 +565,8 @@ export HTTPS_PROXY=http://<host>:8888
 `CONNECT` proxying does not terminate TLS: tinyproxy opens a raw socket and
 pipes bytes, so the handshake happens directly between the client and the
 destination. Certificate validation stays entirely client-side.
+
+> **SEC-04:** HTTP `CONNECT` is restricted to ports 443 and 563 (HTTPS /
+> SSM). The HTTP proxy refuses other ports; SOCKS5 has no such limit.
 
 Chrome extension for browser routing: [Proxy SwitchyOmega](https://chromewebstore.google.com/detail/proxy-switchyomega-v3/hihblcmlaaademjlakdpicchbjnnnkbo)

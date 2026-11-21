@@ -104,7 +104,6 @@ CONF
     # recovery for a stuck daemon is `docker compose restart`, and that must
     # NOT also wipe the cooldown protecting the source IP from a deeper block.
     # Set GATEWAY_STATE_FILE='' to disable the governor entirely.
-    mkdir -p /var/lib/procwatch
     export GATEWAY_STATE_FILE="${GATEWAY_STATE_FILE-/var/lib/procwatch/state.json}"
     ;;
 

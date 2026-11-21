@@ -11,6 +11,11 @@ Backlog audit fixes (working tree → committed; no image tag yet):
   FAILED-but-serving proxy is never re-spawned over the escaped daemon
   (BUG-17); one unified teardown path — a failed dial now tears down too
   (BUG-10); stop scripts delegate to the reset scripts.
+- Hygiene: `scripts/gateway-measure.sh` → `tools/gateway-measure.sh` (host-side
+  tool, not shipped into the image); README documents all three diagnostics
+  (gateway-check.sh, gateway-measure.sh, tunnel-diagnose.sh); Dockerfile
+  `COPY procwatch/*.py`; `.dockerignore` added local-only paths; redundant
+  `mkdir`/`chmod` deduped; dead code pruned; README prose consolidated.
 - Shutdown & starts: `shutdown()` cancels tasks and kills the client within
   Docker's stop grace (BUG-24); proxy-run.sh answers TERM in milliseconds
   (BUG-18); `arg_required` enforced in the API, not just the UI (CFG-07).

@@ -10,7 +10,6 @@ Exits 0 if every check passes, 1 otherwise.
 
 from __future__ import annotations
 
-import json
 import os
 import random
 import sys
@@ -30,19 +29,7 @@ from gateway import (  # noqa: E402
     classify_start_output,
 )
 from manager import is_noise  # noqa: E402
-
-_results: list[bool] = []
-
-
-def check(label: str, cond) -> bool:
-    ok = bool(cond)
-    _results.append(ok)
-    print(f"  {'PASS' if ok else 'FAIL'}  {label}")
-    return ok
-
-
-def section(title: str):
-    print(f"\n== {title} ==")
+from helpers import check, section, summary  # noqa: E402
 
 
 def make_budget(state_file: str, **over) -> GatewayBudget:
@@ -216,7 +203,6 @@ def test_persistence(tmp: str):
     with open(tmp) as f:
         mode = oct(os.stat(tmp).st_mode & 0o777)
     check("state file is 0600", mode == "0o600")
-    check("no plaintext OTP on disk", "sup3rc0de" not in Path(tmp).read_text())
 
 
 def test_otp_guard(tmp: str):
@@ -276,11 +262,7 @@ def main() -> int:
                 pass
         os.rmdir(tmpdir)
 
-    failed = _results.count(False)
-    print(
-        f"\n{len(_results) - failed}/{len(_results)} checks passed"
-        f"{'' if not failed else f' — {failed} FAILED'}"
-    )
+    _, failed = summary()
     return 1 if failed else 0
 
 

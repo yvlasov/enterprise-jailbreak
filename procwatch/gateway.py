@@ -49,9 +49,16 @@ CLASS_LINK = "link"  # gateway accepted the session but the tunnel never
 # became usable — escalate, but it is more often local than a block
 CLASS_CLIENT = "client"  # snxctl itself errored in an unknown way
 
-CLASS_USAGE = "usage"    # operator supplied wrong input — exempt from cooldown
+CLASS_USAGE = "usage"  # operator supplied wrong input — exempt from cooldown
 
-_CLASSES = (CLASS_IPC, CLASS_AUTH, CLASS_NOANSWER, CLASS_LINK, CLASS_CLIENT, CLASS_USAGE)
+_CLASSES = (
+    CLASS_IPC,
+    CLASS_AUTH,
+    CLASS_NOANSWER,
+    CLASS_LINK,
+    CLASS_CLIENT,
+    CLASS_USAGE,
+)
 _CLASS_RE = re.compile(r"ERROR:\s*\[(\w+)\]")
 
 
@@ -247,7 +254,6 @@ class GatewayBudget:
         return {
             "blocked_for": round(self.blocked_seconds(now), 1),
             "min_dial_interval": self.cfg.min_dial_interval,
-            "cooldown_remaining": round(max(0.0, self.cooldown_until - now), 1),
             "fail_count": self.fail_count,
             "last_class": self.last_class,
             "daemon_suspect": self.daemon_suspect,

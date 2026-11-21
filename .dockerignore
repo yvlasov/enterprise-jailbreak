@@ -7,3 +7,11 @@ secrets/
 docker-compose.yml
 Makefile
 tests/
+.venv/
+.agent/
+state/
+sandbox/
+__pycache__/
+*.pyc
+*.pac
+.ruff_cache/

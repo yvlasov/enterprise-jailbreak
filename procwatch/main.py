@@ -97,7 +97,7 @@ async def _parse_arg(request: Request) -> Optional[str]:
     return raw
 
 
-# ── helpers ──────────────────────────────────────────────────────────────────
+# ── response helpers ──────────────────────────────────────────────────────────
 
 
 def _fmt_uptime(seconds: float) -> str:

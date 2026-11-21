@@ -973,12 +973,9 @@ class ProcManager:
 
     # ── gateway budget ──────────────────────────────────────────────────────
 
-    # Args rejected before a dial ever starts — charging cooldown for these
-    # would punish the operator for a typo, not the gateway for a retry.
-    # Usage errors are now detected via the `[usage]` marker in script output
-    # (CLASS_USAGE). The gateway classifier recognizes it and exempts it from
-    # cooldown. Kept as a fallback for legacy output that lacks the marker.
-    _USAGE_ERRORS: tuple[str, ...] = ()
+    # Usage errors (operator typos) are exempt from cooldown via the generic
+    # `[usage]` marker → CLASS_USAGE in the gateway classifier — charging
+    # cooldown for them would punish the operator, not the gateway.
 
     def gateway_blocked(self) -> float:
         """Seconds until a dial is allowed; 0 when unbounded/no governor."""
@@ -1010,8 +1007,6 @@ class ProcManager:
         if not self.gateway:
             return
         text = result.combined or ""
-        if any(s in text for s in self._USAGE_ERRORS):
-            return
         klass = classify_start_output(text)
         if klass == CLASS_USAGE:
             return
@@ -1040,11 +1035,8 @@ class ProcManager:
         secret = os.environ.get(env_name or "", "").replace(" ", "")
         if not secret:
             return None
-        try:
-            import pyotp
-        except ImportError:
-            logger.error("totp_secret_env set but pyotp is not installed")
-            return None
+        import pyotp
+
         try:
             code = pyotp.TOTP(secret).now()
         except Exception as e:

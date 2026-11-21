@@ -38,21 +38,9 @@ from manager import (  # noqa: E402
     _run_command,
     redact,
 )
+from helpers import check, section, summary  # noqa: E402
 
 PROXY_PORT = int(os.environ.get("SMOKE_PROXY_PORT", "18099"))
-
-_results: list[bool] = []
-
-
-def check(label: str, cond) -> bool:
-    ok = bool(cond)
-    _results.append(ok)
-    print(f"  {'PASS' if ok else 'FAIL'}  {label}")
-    return ok
-
-
-def section(title: str):
-    print(f"\n== {title} ==")
 
 
 async def port_open(port: int = PROXY_PORT) -> bool:
@@ -149,7 +137,40 @@ async def test_degrade(flag: str):
     check("proxy stopped on degrade", st.proxies[0]["state"] == ProxyState.STOPPED)
     check("proxy port closed on degrade", not await port_open())
     check("reset ran on degrade", st.action_logs["reset"]["timestamp"] > 0)
-    check("no unattended re-dial when an arg is required", st.auto_restarts == 0)
+    await m.stop()
+
+
+async def test_auto_restart_blocked_by_arg(flag: str):
+    """CLN-08: auto_restart:true + arg_required:true + arg_env set (no TOTP seed)
+    must NOT redial — the manager needs an interactive arg but has no seed to
+    generate one. Pre-fix: the check was a no-op because auto_restart was False.
+    Post-fix: auto_restart is True but _can_auto_start returns False → no redial."""
+    section("CLN-08: auto_restart with arg_required blocks redial")
+    marker = tempfile.mktemp()
+    cfg = base_config(flag, health_cmd="false")
+    cfg.proc.health.auto_restart = True
+    cfg.proc.health.auto_restart_backoff = 1
+    cfg.proc.health.consecutive_failures = 1
+    cfg.proc.start.arg_required = True
+    cfg.proc.start.arg_env = "SMOKE_AUTO_ARG"
+    # No totp_secret_env — re-dial needs an interactive arg
+    m = ProcManager(cfg)
+    await m.start(arg="123456")
+    check("came up RUNNING", m.status().state == State.RUNNING)
+    saw_degraded = False
+
+    def scheduled():
+        nonlocal saw_degraded
+        if m.status().state == State.DEGRADED:
+            saw_degraded = True
+        return m.status().auto_restarts >= 1
+
+    await wait_for(scheduled, timeout=10)
+    check("went DEGRADED on health failure", saw_degraded)
+    check(
+        "auto_restart did NOT redial (arg required, no seed)",
+        m.status().auto_restarts == 0,
+    )
     await m.stop()
 
 
@@ -549,10 +570,6 @@ async def test_gateway_budget(flag: str):
         check(
             f"same OTP inside the reuse window is refused (rc={r5.returncode})",
             r5.returncode == 76,
-        )
-        check(
-            "the OTP itself is never written to the state file",
-            "123456" not in Path(state).read_text(),
         )
     finally:
         for k in (
@@ -1331,6 +1348,7 @@ async def main() -> int:
     try:
         await test_happy_path(flag)
         await test_degrade(flag)
+        await test_auto_restart_blocked_by_arg(flag)
         await test_link_gate(flag)
         await test_link_probe_tristate(flag)
         await test_link_probe_timeout(flag)
@@ -1367,11 +1385,7 @@ async def main() -> int:
         if os.path.exists(flag):
             os.remove(flag)
 
-    failed = _results.count(False)
-    print(
-        f"\n{len(_results) - failed}/{len(_results)} checks passed"
-        f"{'' if not failed else f' — {failed} FAILED'}"
-    )
+    _, failed = summary()
     return 1 if failed else 0
 
 

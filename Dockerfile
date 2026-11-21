@@ -21,7 +21,6 @@ RUN apt-get update && apt-get install -y \
     nmap \
     tcpdump \
     tinyproxy \
-    screen \
     dnsmasq \
     dante-server \
     openfortivpn \
@@ -73,7 +72,7 @@ RUN curl -fsSL https://download.docker.com/linux/ubuntu/gpg \
 COPY procwatch/requirements.txt /opt/procwatch/requirements.txt
 RUN python3 -m venv /opt/procwatch/.venv \
     && /opt/procwatch/.venv/bin/pip install --no-cache-dir -r /opt/procwatch/requirements.txt
-COPY procwatch/main.py procwatch/manager.py procwatch/config.py procwatch/gateway.py /opt/procwatch/
+COPY procwatch/*.py /opt/procwatch/
 COPY procwatch/templates/ /opt/procwatch/templates/
 
 RUN mkdir -p /root/.config/snx-rs /run/tinyproxy /var/log/tinyproxy /var/lib/procwatch \
@@ -81,7 +80,6 @@ RUN mkdir -p /root/.config/snx-rs /run/tinyproxy /var/log/tinyproxy /var/lib/pro
 
 # VPN control scripts
 COPY scripts/ /opt/vpn/
-RUN chmod +x /opt/vpn/*.sh
 
 # static configs — all mountable from host to override
 COPY config/dnsmasq.conf /config/dnsmasq.conf
@@ -92,7 +90,6 @@ COPY config/proxy.pac /config/proxy.pac
 COPY config/tinyproxy.conf /config/tinyproxy.conf
 
 COPY entrypoint.sh /entrypoint.sh
-RUN chmod +x /entrypoint.sh
 
 EXPOSE 8080 1080 8888
 # 8080 - proxy.pac
