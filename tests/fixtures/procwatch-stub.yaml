@@ -12,7 +12,6 @@ proc:
     command: "/opt/vpn/vpn-stop-forticlient.sh"
     timeout: 10
   link:
-    iface: "__VPN_IFACE__"
     timeout: 30
     probe_interval: 1
     ready_probes:

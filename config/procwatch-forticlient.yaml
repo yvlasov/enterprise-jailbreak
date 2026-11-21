@@ -1,3 +1,5 @@
+# Keys omitted here take their schema defaults from procwatch/config.py.
+# Only deviations from those defaults are listed.
 proc:
   name: forticlient-vpn
 
@@ -19,7 +21,6 @@ proc:
 
   # "the client says connected" is not "the tunnel is usable" — proxies wait for these
   link:
-    iface: "__VPN_IFACE__"
     timeout: 60
     probe_interval: 2
     # Per-probe cap: dns-probe.sh worst case is ~26s and the 10s default
@@ -34,17 +35,12 @@ proc:
 
   health:
     command: "__VPN_HEALTH_CMD__"
-    interval: 30
-    success_exit_code: 0
-    consecutive_failures: 3
-    session_ttl: 0
     # Run when health turns OK, before the proxies are (re)started: reloads
     # dnsmasq so it picks up the tunnel's resolvers.
     on_healthy: "/opt/vpn/dns-overlay.sh apply"
     on_degraded: stop        # tear the tunnel down as soon as health fails
     auto_restart: false       # MFA push must be approved on a phone — no unattended re-dial
     auto_restart_backoff: 60
-    max_auto_restarts: 0
 
 # Started only while the VPN is RUNNING, stopped the moment it isn't.
 proxies:

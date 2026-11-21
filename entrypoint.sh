@@ -45,7 +45,6 @@ case "$VPN_TYPE" in
     # below fails fast with a clear error if the chosen mode needs it.
     VPN_HEALTH_IP="${CHECKPOINT_VPN_HEALTH_IP:-}"
     VPN_HEALTH_PORT="${CHECKPOINT_VPN_HEALTH_PORT:-}"
-    VPN_DNS_PROBE="${CHECKPOINT_VPN_DNS_PROBE:-}"
     VPN_HEALTH_DNS="${CHECKPOINT_VPN_HEALTH_DNS:-}"
     VPN_HEALTH_CMD_OVERRIDE="${CHECKPOINT_VPN_HEALTH_CMD:-}"
     # CheckPoint needs an OTP typed in, so the UI should insist on one.
@@ -186,7 +185,9 @@ if [ -n "$VPN_DNS_PROBE" ]; then
     sed -i "s/__VPN_DNS_PROBE__/${VPN_DNS_PROBE}/g" /run/procwatch.yaml
 else
     sed -i '/__VPN_DNS_PROBE__/d' /run/procwatch.yaml
-    echo "note: no *_VPN_DNS_PROBE set — skipping the internal-DNS readiness probe"
+    if [ "$VPN_TYPE" = forticlient ]; then
+        echo "note: FORTI_VPN_DNS_PROBE unset — skipping the internal-DNS readiness probe"
+    fi
 fi
 export PROCWATCH_CONFIG=/run/procwatch.yaml
 

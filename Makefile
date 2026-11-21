@@ -4,6 +4,7 @@
 # $(IMAGE):$(VERSION) and alias $(IMAGE) (= :latest) for the dev compose.
 IMAGE ?= yvlasov/enterprise-jailbreak
 VERSION ?= v0.9.7
+PLATFORM ?= linux/arm64
 
 help:
 	@echo "Usage:"
@@ -16,7 +17,7 @@ help:
 	@echo "  make run-forticlient  Run with FortiClient VPN (requires .env + secrets/forti_vpn_password.txt)"
 
 build:
-	docker build --platform linux/arm64 -t $(IMAGE):$(VERSION) -t $(IMAGE) .
+	docker build --platform $(PLATFORM) -t $(IMAGE):$(VERSION) -t $(IMAGE) .
 
 publish: build
 	docker push $(IMAGE):$(VERSION)

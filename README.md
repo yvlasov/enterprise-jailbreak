@@ -1,7 +1,7 @@
 
 # enterprise-jailbreak
 
-ARM64 Docker image with FortiClient and CheckPoint VPN support, dnsmasq, and two
+ARM64 Docker image by default; set `PLATFORM=linux/amd64` for x86. Supports FortiClient and CheckPoint VPN, dnsmasq, and two
 proxies whose lifetime is bound to the tunnel.
 
 | Port | Service | Notes |
@@ -202,7 +202,7 @@ STOPPED ──► RESETTING ──► STARTING ──► LINKING ──► RUNNI
   `/etc/resolv.conf`, clears the DNS overlay and stale pid files. Idempotent.
 - **LINKING** — the tunnel device existing is not the same as the tunnel working.
   Proxies wait until every `ready_probes` entry passes: device, routes, ping,
-  and (if `*_VPN_DNS_PROBE` is set) internal DNS resolution.
+  and (FortiClient only, when `FORTI_VPN_DNS_PROBE` is set) internal DNS resolution.
 - **RUNNING → DEGRADED** — after **2** consecutive health misses the proxies
   stop (state stays `RUNNING`). After `consecutive_failures` misses (shipped
   templates: **3**) the state becomes `DEGRADED` and `on_degraded` runs
@@ -282,7 +282,7 @@ Neither needs VPN credentials or corporate network access. See
 For FortiClient, also build the `forti-cookie` image on the host:
 
 ```bash
-cd ../forti-cookie && docker build --platform linux/arm64 -t forti-cookie .
+cd ../forti-cookie && docker build --platform ${PLATFORM:-linux/arm64} -t forti-cookie .
 ```
 
 ## Docker Compose (recommended)
@@ -297,6 +297,53 @@ make run-checkpoint
 # or
 make run-forticlient
 ```
+
+`.env` is passed to both services via `env_file`. Each profile's entrypoint
+reads only the vars it needs — the other profile's section can be left
+commented.
+
+### Required variables per profile
+
+**CheckPoint** (`VPN_TYPE=checkpoint`):
+
+| Variable | Required |
+|---|---|
+| `CHECKPOINT_VPN_SERVER` | yes |
+| `CHECKPOINT_VPN_USER` | yes |
+| `CHECKPOINT_VPN_HEALTH_IP` | yes (no default) |
+
+All other variables are optional — see `.env.example` for the complete list
+with defaults.
+
+**FortiClient** (`VPN_TYPE=forticlient`):
+
+| Variable | Required |
+|---|---|
+| `FORTI_VPN_HOST` | yes |
+| `FORTI_VPN_USER` | yes |
+| `FORTI_VPN_PASSWORD` | yes |
+
+All other variables are optional — see `.env.example` for the complete list
+with defaults.
+
+## Health probe ladder
+
+The entrypoint selects a health probe command in this order of preference:
+
+1. **`*_VPN_HEALTH_CMD`** — full override, any shell command
+2. **`*_VPN_HEALTH_DNS`** — resolve a name against `*_VPN_HEALTH_IP` (best: proves
+   the corporate resolver answers over the tunnel, not just that a port is open)
+3. **`*_VPN_HEALTH_PORT`** — TCP connect to `*_VPN_HEALTH_IP:port`
+4. **fallback** — ICMP ping to `*_VPN_HEALTH_IP`
+
+`*_VPN_HEALTH_IP` is the resolver address in DNS mode, the TCP target in PORT
+mode, and the ping target in ICMP mode. If the chosen mode requires it (all
+except CMD), `*_VPN_HEALTH_IP` must be set — the entrypoint fails fast with a
+clear error.
+
+Many corporate networks filter ICMP entirely — a tunnel can carry traffic
+perfectly while every ping is dropped — so ping is the last resort, not the
+default.
 
 ## docker run (quick test)
 
@@ -316,19 +363,6 @@ docker run \
   -e PROXY_ALLOW_CIDR=10.8.0.0/24 \
   yvlasov/enterprise-jailbreak
 ```
-
-| Env var | Default | Description |
-|---|---|---|
-| `CHECKPOINT_VPN_SERVER` | — | CheckPoint server hostname/IP |
-| `CHECKPOINT_VPN_USER` | — | Username |
-| `CHECKPOINT_VPN_PASSWORD` | — | AD domain password (plain text; base64-encoded automatically) |
-| `CHECKPOINT_VPN_LOGIN_TYPE` | `vpn_Indeed` | snx-rs login type |
-| `CHECKPOINT_VPN_TUNNEL_TYPE` | `ssl` | Tunnel type |
-| `CHECKPOINT_VPN_IGNORE_CERT` | `true` | Ignore server cert |
-| `CHECKPOINT_VPN_HEALTH_IP` | — | Health probe target inside the tunnel (required, no default; e.g. the corporate resolver's IP) |
-| `CHECKPOINT_VPN_IFACE` | `snx-tun` | VPN tunnel interface |
-| `CHECKPOINT_VPN_DNS_PROBE` | — | Internal hostname that must resolve before proxies start |
-| `CHECKPOINT_VPN_TOTP_SECRET` | — | Indeed TOTP seed. Set it and ProcWatch generates the OTP itself, which is what makes unattended re-dial possible |
 
 ### FortiClient VPN
 
@@ -357,19 +391,6 @@ docker run \
   yvlasov/enterprise-jailbreak
 ```
 
-| Env var | Default | Description |
-|---|---|---|
-| `FORTI_VPN_HOST` | — | FortiGate hostname |
-| `FORTI_VPN_USER` | — | Username |
-| `FORTI_VPN_PASSWORD` | — | Password |
-| `FORTI_VPN_PORT` | `443` | FortiGate port |
-| `FORTI_VPN_TRUSTED_CERT` | — | Trusted cert hash (optional) |
-| `FORTI_VPN_HEALTH_IP` | `8.8.8.8` | IP to ping for health check |
-| `FORTI_VPN_IFACE` | `ppp0` | VPN tunnel interface |
-| `FORTI_VPN_DNS_PROBE` | — | Internal hostname that must resolve before proxies start |
-| `FORTI_SECRET_XFER_DIR` | `/run/ej-secrets` | Directory mounted at the same path on host and container, used to hand the password to forti-cookie as a file rather than `-e` |
-| `FORTI_VPN_DNS_ARGS` | `--set-dns=0 --pppd-no-peerdns` | Stops openfortivpn rewriting `/etc/resolv.conf`; override if your build lacks these flags |
-
 The docker socket mount is mandatory: `forti-cookie` drives the MFA browser login
 and must run on the host daemon.
 
@@ -378,58 +399,12 @@ and must run on the host daemon.
 Templates live in `/config/procwatch-checkpoint.yaml` and
 `/config/procwatch-forticlient.yaml`. At startup the active template is rendered
 to `/run/procwatch.yaml` with `__VPN_HEALTH_IP__` and `__VPN_IFACE__`
-substituted; the `getent hosts __VPN_DNS_PROBE__` probe is either filled in from
-`*_VPN_DNS_PROBE` or dropped when that variable is unset.
+substituted; the `getent hosts __VPN_DNS_PROBE__` probe (FortiClient only) is
+either filled in from `FORTI_VPN_DNS_PROBE` or dropped when that variable is unset.
 
-```yaml
-proc:
-  name: checkpoint-vpn
-  reset:                                  # runs before every start
-    command: "/opt/vpn/vpn-reset-checkpoint.sh"
-    timeout: 30
-  start:
-    command: "/opt/vpn/vpn-start-checkpoint.sh"
-    arg_env: "CHECKPOINT_VPN_OTP"         # ProcWatch injects the /start arg here
-    totp_secret_env: "CHECKPOINT_VPN_TOTP_SECRET"
-    timeout: 120
-    ready_match: "Connected since"
-    failure_match: "ERROR:"
-  stop:
-    command: "/opt/vpn/vpn-stop-checkpoint.sh"
-    timeout: 10
-  link:                                   # gate before proxies may start
-    iface: "snx-tun"
-    timeout: 60
-    probe_interval: 2
-    ready_probes:
-      - "ip -o link show snx-tun"
-      - "ip route show dev snx-tun | grep -q ."
-      - "ping -c 1 -W 2 10.0.0.53"
-      - "getent hosts intranet.corp.example.com"
-  health:
-    command: "ping -c 1 -W 2 10.0.0.53"
-    interval: 30
-    consecutive_failures: 3
-    session_ttl: 0
-    on_degraded: reset                    # local teardown only — never dials
-    auto_restart: false                   # no unattended reconnects (see above)
-    auto_restart_backoff: 120
-    max_auto_restarts: 0
-
-proxies:                                  # started only while state is RUNNING
-  - name: dante
-    command: "danted -f /run/danted.conf"
-    listen: 1080                          # TCP port probed for readiness
-    ready_timeout: 10
-  - name: tinyproxy
-    command: "tinyproxy -d -c /run/tinyproxy.conf"
-    listen: 8888
-    ready_timeout: 10
-
-host: "0.0.0.0"
-port: 8080
-log_level: "info"
-```
+Keys omitted from the templates take their schema defaults from
+`procwatch/config.py` — only deviations are listed. The schema rejects
+unknown keys at load time, so typo'd YAML keys fail loudly.
 
 Mount a custom template to override:
 ```bash

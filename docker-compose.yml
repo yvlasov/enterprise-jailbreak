@@ -1,103 +1,55 @@
+# ── shared defaults (deduped via anchor) ─────────────────────────────────────
+# Each profile ignores the other's vars — the entrypoint reads only what it needs.
+# See .env.example for the complete variable list with defaults.
+x-common: &common
+  image: yvlasov/enterprise-jailbreak
+  init: true                      # reap the VPN client's orphaned children
+  cap_add:
+    - NET_ADMIN
+  security_opt:
+    # Docker mounts /proc/sys read-only; VPN clients need it writable to set
+    # per-interface sysctls on their tunnel device. Without this the tunnel
+    # comes up and is then torn down with "Read-only file system (os error 30)".
+    - systempaths=unconfined
+  ports:
+    - "8080:8080"                 # ProcWatch UI/API + proxy.pac
+    - "1080:1080"                 # Dante SOCKS5
+    - "8888:8888"                 # tinyproxy HTTP CONNECT
+  restart: unless-stopped
+
 services:
 
   checkpoint:
-    image: yvlasov/enterprise-jailbreak
+    <<: *common
     profiles: [checkpoint]
-    init: true                      # reap the VPN client's orphaned children
-    cap_add:
-      - NET_ADMIN
-    security_opt:
-      # Docker mounts /proc/sys read-only; VPN clients need it writable to set
-      # per-interface sysctls on their tunnel device. Without this the tunnel
-      # comes up and is then torn down with "Read-only file system (os error 30)".
-      - systempaths=unconfined
-    ports:
-      - "8080:8080"                 # ProcWatch UI/API + proxy.pac
-      - "1080:1080"                 # Dante SOCKS5
-      - "8888:8888"                 # tinyproxy HTTP CONNECT
+    env_file: .env
     environment:
+      # Per-service override (env_file is shared; one .env cannot hold two
+      # VPN_TYPE values). environment wins over env_file.
       VPN_TYPE: checkpoint
-      CHECKPOINT_VPN_SERVER: ${CHECKPOINT_VPN_SERVER}
-      CHECKPOINT_VPN_USER: ${CHECKPOINT_VPN_USER}
-      # required — health probe target inside the tunnel (no default)
-      CHECKPOINT_VPN_HEALTH_IP: ${CHECKPOINT_VPN_HEALTH_IP:-}
-      CHECKPOINT_VPN_HEALTH_PORT: ${CHECKPOINT_VPN_HEALTH_PORT:-}
-      CHECKPOINT_VPN_HEALTH_DNS: ${CHECKPOINT_VPN_HEALTH_DNS:-}
-      CHECKPOINT_VPN_HEALTH_CMD: ${CHECKPOINT_VPN_HEALTH_CMD:-}
-      CHECKPOINT_VPN_DNS_PROBE: ${CHECKPOINT_VPN_DNS_PROBE:-}
-      CHECKPOINT_VPN_DEBUG: ${CHECKPOINT_VPN_DEBUG:-0}
-      CHECKPOINT_VPN_LOG_LEVEL: ${CHECKPOINT_VPN_LOG_LEVEL:-}
-      # Gateway contact budget — see .env.example; state survives container
-      # restarts via the ./state bind mount below.
-      GATEWAY_MIN_DIAL_INTERVAL: ${GATEWAY_MIN_DIAL_INTERVAL:-}
-      GATEWAY_COOLDOWN_BASE: ${GATEWAY_COOLDOWN_BASE:-}
-      GATEWAY_COOLDOWN_MAX: ${GATEWAY_COOLDOWN_MAX:-}
-      GATEWAY_OTP_REUSE_WINDOW: ${GATEWAY_OTP_REUSE_WINDOW:-}
-      GATEWAY_IPC_COOLDOWN: ${GATEWAY_IPC_COOLDOWN:-}
-      DNS_PROBE_ROUNDS: ${DNS_PROBE_ROUNDS:-}
-      ARG_REQUIRED: ${ARG_REQUIRED:-}
-      PROXY_ALLOW_CIDR: ${PROXY_ALLOW_CIDR:-127.0.0.1/32}
-      VPN_MSS_VALUE: ${VPN_MSS_VALUE:-}
-      UPSTREAM_DNS: ${UPSTREAM_DNS:-8.8.8.8}
-      VPN_DNS_SERVERS: ${VPN_DNS_SERVERS:-}
-      VPN_DNS_ZONES: ${VPN_DNS_ZONES:-}
+    # Required vars in .env for this profile (see .env.example):
+    #   CHECKPOINT_VPN_SERVER=...
+    #   CHECKPOINT_VPN_USER=...
+    #   CHECKPOINT_VPN_HEALTH_IP=...   (no default)
     devices:
       # snx-rs creates snx-tun, a TUN device — NET_ADMIN alone is not enough
       - /dev/net/tun
-    restart: unless-stopped
     volumes:
       - ./state:/var/lib/procwatch      # gateway cooldown state (gitignored)
-    #volumes:
-    #   - ./config/dnsmasq.conf:/config/dnsmasq.conf:ro
-    #   - ./config/danted.conf:/config/danted.conf:ro
-    #   - ./config/proxy.pac:/config/proxy.pac:ro
-    #   - ./config/tinyproxy.conf:/config/tinyproxy.conf:ro
     secrets:
       - checkpoint_vpn_password
       # - checkpoint_vpn_totp_secret   # enables unattended re-dial
 
   forticlient:
-    image: yvlasov/enterprise-jailbreak
+    <<: *common
     profiles: [forticlient]
-    init: true
-    cap_add:
-      - NET_ADMIN
-    security_opt:
-      # Docker mounts /proc/sys read-only; VPN clients need it writable to set
-      # per-interface sysctls on their tunnel device. Without this the tunnel
-      # comes up and is then torn down with "Read-only file system (os error 30)".
-      - systempaths=unconfined
-    ports:
-      - "8080:8080"
-      - "1080:1080"
-      - "8888:8888"
+    env_file: .env
     environment:
-      VPN_TYPE: forticlient
-      FORTI_VPN_HOST: ${FORTI_VPN_HOST}
-      FORTI_VPN_USER: ${FORTI_VPN_USER}
-      FORTI_VPN_HEALTH_IP: ${FORTI_VPN_HEALTH_IP:-8.8.8.8}
-      FORTI_VPN_HEALTH_PORT: ${FORTI_VPN_HEALTH_PORT:-}
-      FORTI_VPN_HEALTH_DNS: ${FORTI_VPN_HEALTH_DNS:-}
-      FORTI_VPN_HEALTH_CMD: ${FORTI_VPN_HEALTH_CMD:-}
-      FORTI_VPN_DNS_PROBE: ${FORTI_VPN_DNS_PROBE:-}
-      ARG_REQUIRED: ${ARG_REQUIRED:-}
-      PROXY_ALLOW_CIDR: ${PROXY_ALLOW_CIDR:-127.0.0.1/32}
-      VPN_MSS_VALUE: ${VPN_MSS_VALUE:-}
-      UPSTREAM_DNS: ${UPSTREAM_DNS:-8.8.8.8}
-      VPN_DNS_SERVERS: ${VPN_DNS_SERVERS:-}
-      VPN_DNS_ZONES: ${VPN_DNS_ZONES:-}
-      # Same path on both sides: the bind source below is resolved by the host
-      # daemon, so the password file this container writes must be visible to it.
-      FORTI_SECRET_XFER_DIR: ${FORTI_SECRET_XFER_DIR:-/run/ej-secrets}
-    restart: unless-stopped
+      VPN_TYPE: forticlient   # per-service override; see checkpoint service
     volumes:
       # mandatory — forti-cookie runs on the host daemon to drive the MFA login
       - /var/run/docker.sock:/var/run/docker.sock
       - ${FORTI_SECRET_XFER_DIR:-/run/ej-secrets}:${FORTI_SECRET_XFER_DIR:-/run/ej-secrets}
-    #   - ./config/dnsmasq.conf:/config/dnsmasq.conf:ro
-    #   - ./config/danted.conf:/config/danted.conf:ro
-    #   - ./config/proxy.pac:/config/proxy.pac:ro
-    #   - ./config/tinyproxy.conf:/config/tinyproxy.conf:ro
     devices:
       - /dev/ppp
     secrets:

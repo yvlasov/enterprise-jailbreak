@@ -18,7 +18,7 @@ pass=0; fail=0
 check()   { if eval "$2"; then echo "  PASS  $1"; pass=$((pass+1)); else echo "  FAIL  $1"; fail=$((fail+1)); fi; }
 section() { echo; echo "== $1 =="; }
 
-[ "${BUILD:-0}" = 1 ] && docker build --platform linux/arm64 -t "$IMAGE" "$REPO"
+[ "${BUILD:-0}" = 1 ] && docker build --platform ${PLATFORM:-linux/arm64} -t "$IMAGE" "$REPO"
 
 STUB="$(mktemp -d)"
 cleanup() { docker rm -f "$NAME" >/dev/null 2>&1; rm -rf "$STUB"; }
@@ -42,7 +42,7 @@ wait
 EOF
 
 docker rm -f "$NAME" >/dev/null 2>&1
-docker run -d --name "$NAME" --platform linux/arm64 --entrypoint sleep \
+docker run -d --name "$NAME" --platform ${PLATFORM:-linux/arm64} --entrypoint sleep \
     "$IMAGE" 3600 >/dev/null || { echo "failed to start container"; exit 1; }
 docker cp "$STUB/snxctl" "$NAME":/usr/local/bin/snxctl
 docker cp "$STUB/snx-rs" "$NAME":/usr/local/bin/snx-rs

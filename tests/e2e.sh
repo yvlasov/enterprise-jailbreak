@@ -30,10 +30,10 @@ wait_state() {
 cleanup() { docker rm -f "$NAME" >/dev/null 2>&1; }
 trap cleanup EXIT
 
-[ "${BUILD:-0}" = 1 ] && docker build --platform linux/arm64 -t "$IMAGE" "$REPO"
+[ "${BUILD:-0}" = 1 ] && docker build --platform ${PLATFORM:-linux/arm64} -t "$IMAGE" "$REPO"
 
 cleanup
-docker run -d --name "$NAME" --platform linux/arm64 --cap-add NET_ADMIN --init \
+docker run -d --name "$NAME" --platform ${PLATFORM:-linux/arm64} --cap-add NET_ADMIN --init \
     -p "${API_PORT}:8080" \
     -e VPN_TYPE=forticlient \
     -e FORTI_VPN_HOST=stub.example.com \

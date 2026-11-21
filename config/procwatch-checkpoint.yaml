@@ -1,3 +1,5 @@
+# Keys omitted here take their schema defaults from procwatch/config.py.
+# Only deviations from those defaults are listed.
 proc:
   name: checkpoint-vpn
 
@@ -16,7 +18,6 @@ proc:
     timeout: 150              # the script now bails on a 45s silent gateway;
                               # this is only the outer safety net
     ready_match: "Connected since"
-    failure_match: "ERROR:"
 
   stop:
     command: "/opt/vpn/vpn-stop-checkpoint.sh"
@@ -31,7 +32,6 @@ proc:
   # dnsmasq only knows the zone after the overlay hook, which must not be
   # gated on its own wiring (deadlock: healthy tunnel, failed probes).
   link:
-    iface: "__VPN_IFACE__"
     timeout: 60
     probe_interval: 2
     # Per-probe cap: dns-probe.sh worst case is ~26s and the 10s default
@@ -45,10 +45,6 @@ proc:
 
   health:
     command: "__VPN_HEALTH_CMD__"
-    interval: 30
-    success_exit_code: 0
-    consecutive_failures: 3
-    session_ttl: 0
     # Run when health turns OK, before the proxies are (re)started: reloads
     # dnsmasq so it picks up the tunnel's resolvers.
     on_healthy: "/opt/vpn/dns-overlay.sh apply"
@@ -59,7 +55,6 @@ proc:
     # and waits for a human to POST /start.
     auto_restart: false
     auto_restart_backoff: 120
-    max_auto_restarts: 0
 
 # Started only while the VPN is RUNNING, stopped the moment it isn't.
 proxies:

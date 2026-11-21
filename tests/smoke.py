@@ -79,7 +79,6 @@ def base_config(link_flag: str, health_cmd: str = "true", **health) -> AppConfig
             },
             "stop": {"command": "echo stopped", "timeout": 5},
             "link": {
-                "iface": "stub0",
                 "timeout": 6,
                 "probe_interval": 0.5,
                 "ready_probes": [f"test -f {link_flag}"],
@@ -88,7 +87,6 @@ def base_config(link_flag: str, health_cmd: str = "true", **health) -> AppConfig
                 "command": health_cmd,
                 "interval": 1,
                 "consecutive_failures": 2,
-                "on_degraded": "reset",
                 **health,
             },
         },
@@ -384,6 +382,106 @@ def test_config_errors():
     )
     cfg = load_config(good)
     check("valid config still loads", cfg.proc.start.command == "true")
+    shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def test_extra_forbid():
+    """CFG-06: unknown keys in config YAML must fail with a readable
+    SystemExit naming the path and the offending key — never a silent
+    ignore or a cryptic pydantic traceback."""
+    section("extra=forbid: unknown keys are rejected")
+    tmpdir = tempfile.mkdtemp(prefix="smoke-extra.")
+
+    # A valid minimal config must still load.
+    valid = os.path.join(tmpdir, "valid.yaml")
+    Path(valid).write_text(
+        "proc:\n"
+        "  name: t\n"
+        "  start: {command: 'true'}\n"
+        "  stop: {command: 'true'}\n"
+        "  health: {command: 'true'}\n"
+        "proxies: []\n"
+    )
+    cfg = load_config(valid)
+    check("valid minimal config loads", cfg.proc.name == "t")
+
+    # A config with an unknown key at the top level.
+    bad_top = os.path.join(tmpdir, "bad_top.yaml")
+    Path(bad_top).write_text(
+        "proc:\n"
+        "  name: t\n"
+        "  start: {command: 'true'}\n"
+        "  stop: {command: 'true'}\n"
+        "  health: {command: 'true'}\n"
+        "proxies: []\n"
+        "typo_key: should_fail\n"
+    )
+    try:
+        load_config(bad_top)
+        check("unknown top-level key is rejected", False)
+    except SystemExit as e:
+        msg = str(e)
+        check("unknown top-level key: SystemExit raised", True)
+        check("unknown top-level key: path in message", bad_top in msg)
+        check("unknown top-level key: key name in message", "typo_key" in msg)
+    except Exception as e:
+        check(f"unknown top-level key: SystemExit, not {type(e).__name__}", False)
+
+    # A config with an unknown key nested under proc.
+    bad_proc = os.path.join(tmpdir, "bad_proc.yaml")
+    Path(bad_proc).write_text(
+        "proc:\n"
+        "  name: t\n"
+        "  start: {command: 'true'}\n"
+        "  stop: {command: 'true'}\n"
+        "  health: {command: 'true'}\n"
+        "  typo_field: should_fail\n"
+        "proxies: []\n"
+    )
+    try:
+        load_config(bad_proc)
+        check("unknown proc-level key is rejected", False)
+    except SystemExit as e:
+        msg = str(e)
+        check("unknown proc-level key: SystemExit raised", True)
+        check("unknown proc-level key: path in message", bad_proc in msg)
+        check("unknown proc-level key: key name in message", "typo_field" in msg)
+    except Exception as e:
+        check(f"unknown proc-level key: SystemExit, not {type(e).__name__}", False)
+
+    # A config with an unknown key in a link block (iface was removed).
+    bad_link = os.path.join(tmpdir, "bad_link.yaml")
+    Path(bad_link).write_text(
+        "proc:\n"
+        "  name: t\n"
+        "  start: {command: 'true'}\n"
+        "  stop: {command: 'true'}\n"
+        "  health: {command: 'true'}\n"
+        "  link: {iface: 'should_fail'}\n"
+        "proxies: []\n"
+    )
+    try:
+        load_config(bad_link)
+        check("removed link.iface key is rejected", False)
+    except SystemExit as e:
+        msg = str(e)
+        check("removed link.iface: SystemExit raised", True)
+        check("removed link.iface: path in message", bad_link in msg)
+        check("removed link.iface: key name in message", "iface" in msg)
+    except Exception as e:
+        check(f"removed link.iface: SystemExit, not {type(e).__name__}", False)
+
+    # The shipped template fixtures must still load.
+    fixture = REPO / "tests" / "fixtures" / "procwatch-stub.yaml"
+    if fixture.exists():
+        try:
+            load_config(str(fixture))
+            check("fixture procwatch-stub.yaml loads", True)
+        except SystemExit as e:
+            check(f"fixture loads, not SystemExit: {e}", False)
+        except Exception as e:
+            check(f"fixture loads, not {type(e).__name__}", False)
+
     shutil.rmtree(tmpdir, ignore_errors=True)
 
 
@@ -945,6 +1043,7 @@ async def main() -> int:
         await test_pipe_drain()
         await test_auto_restart()
         test_config_errors()
+        test_extra_forbid()
         await test_redaction()
         await test_gateway_budget(flag)
         await test_dns_prelink()
