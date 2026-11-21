@@ -31,6 +31,7 @@ fi
 ip route flush dev "$IFACE" 2>/dev/null
 
 /opt/vpn/dns-overlay.sh clear
+rm -f /var/run/ppp*.pid 2>/dev/null
 /opt/vpn/reset-common.sh
 
 echo "[reset] link clean"

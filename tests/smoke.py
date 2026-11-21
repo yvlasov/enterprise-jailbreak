@@ -804,6 +804,127 @@ async def test_escaped_proxy():
             os.remove(p)
 
 
+async def test_failed_dial_teardown(flag: str):
+    """BUG-10: a failed dial must run teardown (stop command + kill) before
+    setting FAILED. Pre-fix: the stop command never runs → FAIL."""
+    section("failed dial runs teardown")
+    tmpdir = tempfile.mkdtemp(prefix="smoke-bug10.")
+    stop_marker = os.path.join(tmpdir, "stop_marker")
+    dial_cmd = "echo dialing; echo 'ERROR: dial failed'; exit 1"
+    stop_cmd = f"echo stopped; touch {stop_marker}"
+
+    cfg = base_config(flag)
+    cfg.proc.start.command = dial_cmd
+    cfg.proc.start.failure_match = "ERROR:"
+    cfg.proc.start.ready_match = None
+    cfg.proc.stop.command = stop_cmd
+
+    m = ProcManager(cfg)
+    result = await m.start()
+    check(f"dial failed (rc={result.returncode})", result.returncode != 0)
+    st = m.status()
+    check(f"state FAILED (got {st.state.value})", st.state == State.FAILED)
+    check("stop command ran on failed dial", os.path.exists(stop_marker))
+    check(
+        "proxies stopped on failed dial", st.proxies[0]["state"] == ProxyState.STOPPED
+    )
+    check("action log has 'stop' entry", "stop" in st.action_logs)
+    shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+async def test_link_failure_logs(flag: str):
+    """BUG-10: link-gate failure teardown must log the stop command.
+    Pre-fix: _teardown_after_failure does NOT log → FAIL."""
+    section("link-gate failure logs teardown stop command")
+    missing = tempfile.mktemp()  # never created — probe never passes
+    m = ProcManager(base_config(missing))
+    m.cfg.link.timeout = 2
+    await m.start()
+    st = m.status()
+    check(f"state FAILED (got {st.state.value})", st.state == State.FAILED)
+    check(
+        "teardown stop command IS logged in action_logs",
+        "stop" in st.action_logs,
+    )
+
+
+async def test_teardown_consistency(flag: str):
+    """BUG-10: stop/degrade/failure consistency — action logs present for each
+    path's teardown; degrade with on_degraded=stop logs 'stop', with reset logs
+    'reset'; counters: stop zeroes, degrade preserves."""
+    section("teardown consistency: logs and counters per path")
+
+    # --- stop zeroes counters ---
+    m_stop = ProcManager(base_config(flag))
+    await m_stop.start()
+    check("stop: came up RUNNING", m_stop.status().state == State.RUNNING)
+    await m_stop.stop()
+    st_stop = m_stop.status()
+    check("stop: action log has 'stop'", "stop" in st_stop.action_logs)
+    check("stop: consecutive_failures zeroed", st_stop.consecutive_failures == 0)
+    check("stop: auto_restarts zeroed", st_stop.auto_restarts == 0)
+
+    # --- degrade with on_degraded=stop logs 'stop' ---
+    m_degrade_stop = ProcManager(
+        base_config(
+            flag, health_cmd="false", on_degraded="stop", consecutive_failures=1
+        )
+    )
+    await m_degrade_stop.start()
+    check(
+        "degrade(stop): came up RUNNING", m_degrade_stop.status().state == State.RUNNING
+    )
+    await wait_for(lambda: m_degrade_stop.status().state == State.DEGRADED)
+    st_ds = m_degrade_stop.status()
+    check(
+        f"degrade(stop): state DEGRADED (got {st_ds.state.value})",
+        st_ds.state == State.DEGRADED,
+    )
+    check("degrade(stop): action log has 'stop'", "stop" in st_ds.action_logs)
+    # counters preserved on degrade
+    check(
+        "degrade(stop): consecutive_failures preserved", st_ds.consecutive_failures >= 1
+    )
+    await m_degrade_stop.stop()
+
+    # --- degrade with on_degraded=reset logs 'reset' ---
+    m_degrade_reset = ProcManager(
+        base_config(
+            flag, health_cmd="false", on_degraded="reset", consecutive_failures=1
+        )
+    )
+    await m_degrade_reset.start()
+    check(
+        "degrade(reset): came up RUNNING",
+        m_degrade_reset.status().state == State.RUNNING,
+    )
+    await wait_for(lambda: m_degrade_reset.status().state == State.DEGRADED)
+    st_dr = m_degrade_reset.status()
+    check(
+        f"degrade(reset): state DEGRADED (got {st_dr.state.value})",
+        st_dr.state == State.DEGRADED,
+    )
+    check("degrade(reset): action log has 'reset'", "reset" in st_dr.action_logs)
+    await m_degrade_reset.stop()
+
+    # --- failed dial logs 'stop' ---
+    tmpdir = tempfile.mkdtemp(prefix="smoke-bug10-cons.")
+    fail_dial = f"echo dialing; echo 'ERROR: fail'; exit 1"
+    cfg_fail = base_config(flag)
+    cfg_fail.proc.start.command = fail_dial
+    cfg_fail.proc.start.failure_match = "ERROR:"
+    cfg_fail.proc.start.ready_match = None
+    m_fail = ProcManager(cfg_fail)
+    await m_fail.start()
+    st_fail = m_fail.status()
+    check(
+        f"failed dial: state FAILED (got {st_fail.state.value})",
+        st_fail.state == State.FAILED,
+    )
+    check("failed dial: action log has 'stop'", "stop" in st_fail.action_logs)
+    shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 async def main() -> int:
     if await port_open():
         print(
@@ -835,6 +956,9 @@ async def main() -> int:
         await test_live_buffer_bounded(flag)
         await test_start_during_stop(flag)
         await test_escaped_proxy()
+        await test_failed_dial_teardown(flag)
+        await test_link_failure_logs(flag)
+        await test_teardown_consistency(flag)
     finally:
         if os.path.exists(flag):
             os.remove(flag)

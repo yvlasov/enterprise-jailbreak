@@ -824,6 +824,7 @@ class ProcManager:
 
         if not dialed:
             self._record_dial_failure(result)
+            await self._teardown_after_failure()
             async with self._lock:
                 self._set_state(State.FAILED)
             return result
@@ -879,16 +880,10 @@ class ProcManager:
             self._cancel_health_task()
             self._cancel_auto_restart()
 
-        await self.proxies.stop_all()
-        result, _ = await _run_command(self.cfg.stop.command, self.cfg.stop.timeout)
-        self._log_action("stop", result)
+        result = await self._teardown(log=True, zero_counters=True)
 
         async with self._lock:
-            await self._kill_running_proc()
             self._set_state(State.STOPPED)
-            self._started_at = None
-            self._consecutive_failures = 0
-            self._auto_restarts = 0
 
         return result
 
@@ -1038,10 +1033,38 @@ class ProcManager:
 
         return all(e["ok"] for e in self._link_probes)
 
-    async def _teardown_after_failure(self):
+    async def _teardown(
+        self, *, reset: bool = False, log: bool = True, zero_counters: bool = False
+    ) -> CommandResult:
+        """Unified teardown: stop proxies, run stop/reset command, log, kill,
+        clear _started_at, and optionally zero failure counters.
+
+        Callers keep their own state transitions and lock boundaries.
+        """
         await self.proxies.stop_all()
-        await _run_command(self.cfg.stop.command, self.cfg.stop.timeout)
+
+        if reset and self.cfg.reset:
+            result, _ = await _run_command(
+                self.cfg.reset.command, self.cfg.reset.timeout
+            )
+            action_name = "reset"
+        else:
+            result, _ = await _run_command(self.cfg.stop.command, self.cfg.stop.timeout)
+            action_name = "stop"
+
+        if log:
+            self._log_action(action_name, result)
+
         await self._kill_running_proc()
+        self._started_at = None
+        if zero_counters:
+            self._consecutive_failures = 0
+            self._auto_restarts = 0
+
+        return result
+
+    async def _teardown_after_failure(self):
+        await self._teardown(log=True)
 
     async def _kill_running_proc(self):
         if self._proc_drain and not self._proc_drain.done():
@@ -1099,21 +1122,14 @@ class ProcManager:
         """Tunnel is unusable — tear the proxies down before anything can use them."""
         logger.warning("degraded: %s", reason)
         self._set_state(State.DEGRADED)
-        await self.proxies.stop_all()
 
         action = self.cfg.health.on_degraded
         if action == "stop":
-            result, _ = await _run_command(self.cfg.stop.command, self.cfg.stop.timeout)
-            self._log_action("stop", result)
-            await self._kill_running_proc()
-            self._started_at = None
+            await self._teardown(reset=False)
         elif action == "reset" and self.cfg.reset:
-            result, _ = await _run_command(
-                self.cfg.reset.command, self.cfg.reset.timeout
-            )
-            self._log_action("reset", result)
-            await self._kill_running_proc()
-            self._started_at = None
+            await self._teardown(reset=True)
+        else:
+            await self.proxies.stop_all()
 
         self._schedule_auto_restart()
 

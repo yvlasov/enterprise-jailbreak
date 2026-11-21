@@ -9,6 +9,6 @@ if [ -f /run/resolv.conf.managed ]; then
 fi
 
 # Stale pid files block a clean proxy restart.
-rm -f /run/tinyproxy/tinyproxy.pid /var/run/ppp*.pid 2>/dev/null
+rm -f /run/tinyproxy/tinyproxy.pid 2>/dev/null
 
 exit 0

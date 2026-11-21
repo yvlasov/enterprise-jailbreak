@@ -1,9 +1,5 @@
 #!/bin/bash
-# Stop = end the session, then local DNS teardown. The session-clear ladder
-# releases the gateway session when the daemon can answer, and restarts the
-# daemon locally when it cannot (a stuck daemon may be hammering the gateway
-# with connect retries; only killing it stops the flood).
+# Stop performs a full local reset (idempotent). Session-clear + dns-overlay
+# is a subset of the reset ladder; delegating avoids divergence.
 set +e
-/opt/vpn/checkpoint-session-clear.sh
-/opt/vpn/dns-overlay.sh clear
-exit 0
+exec /opt/vpn/vpn-reset-checkpoint.sh
