@@ -64,8 +64,9 @@ Consequences for how this image behaves:
 - **A single OTP answers a single challenge.** Resubmitting the same code
   inside its validity window is refused locally (429-style `rc 76`) before it
   can become a failed authentication against the account.
-- **Nothing probes the gateway.** No pre-flight reachability check runs before
-  a dial; the only gateway contact is the single connection you asked for.
+- **No automatic pre-flight probes.** No reachability check runs before
+  a dial; the only gateway contact is the single connection you asked for
+  (plus a disconnect if the daemon is already live — exact cost unmeasured).
   `/opt/vpn/gateway-check.sh` and `/opt/vpn/gateway-measure.sh` exist for
   manual use and are never called automatically.
 - **Health checks target the internal network** (`*_VPN_HEALTH_IP`), not the
@@ -154,12 +155,14 @@ teardown (reset before a dial, stop, degrade) runs one ladder:
    retry flood.
 
 The gateway budget treats an IPC failure as what it is — a LOCAL problem.
-No rate-limit cooldown is charged for it; instead `daemon_suspect` is set,
+A flat pacing cooldown (`GATEWAY_IPC_COOLDOWN`, default 30 s) is charged —
+no escalation, no fail_count — and `daemon_suspect` is set,
 surfaced in `/status` and the UI, so the next Start is understood to include
 a daemon bounce. The dial scripts also fail in classes — `ERROR: [ipc]`,
-`[auth]`, `[noanswer]`, `[client]` — and the class decides the cooldown: auth gets a
-flat penalty (account lockout risk), gateway silence gets exponential
-backoff (looks like a block), IPC gets none.
+`[auth]`, `[noanswer]`, `[link]`, `[client]` — and the class decides the cooldown: auth gets a
+flat penalty (account lockout risk), gateway silence, link and client get
+exponential backoff (looks like a block), IPC gets a flat cooldown (no
+escalation, no fail_count).
 
 **Observed gateway etiquette (operator, 2026-11):** after a wedge, the
 FIRST dial commonly authenticates fully and then stalls at ~90 % of
@@ -183,10 +186,15 @@ They exist only in the `RUNNING` state:
    /start(otp)      reset done       ready_match      probes pass
 STOPPED ──► RESETTING ──► STARTING ──► LINKING ──► RUNNING
    ▲            ▲                          │            │
-   │            │                          │ timeout    │ N health fails
-   │  /stop     │                          ▼            ▼
-   └────────────┴──────────────────────  FAILED  ◄─ DEGRADED
-                        proxies DOWN + reset run automatically
+   │            │                          │ timeout    │ 2 misses → proxies stop
+   │  /stop     │                          │            │ (state stays RUNNING)
+   │            │                          │            │ 3 misses
+   │            │                          ▼            ▼
+   └────────────┴──────────────────────  FAILED   DEGRADED
+                                              │
+                                              │ on_degraded (stop/reset)
+                                              ▼
+                                          proxies DOWN
 ```
 
 - **RESETTING** — `vpn-reset-<type>.sh` runs before *every* start: kills leftover
@@ -195,11 +203,12 @@ STOPPED ──► RESETTING ──► STARTING ──► LINKING ──► RUNNI
 - **LINKING** — the tunnel device existing is not the same as the tunnel working.
   Proxies wait until every `ready_probes` entry passes: device, routes, ping,
   and (if `*_VPN_DNS_PROBE` is set) internal DNS resolution.
-- **RUNNING → DEGRADED** — after `consecutive_failures` health failures the
-  proxies are stopped immediately, then `on_degraded` runs (`reset` by default).
-  Proxies are always started fresh, never resumed: Dante binds its external
-  interface once at startup, so a redial that recreates the device needs a
-  restart.
+- **RUNNING → DEGRADED** — after **2** consecutive health misses the proxies
+  stop (state stays `RUNNING`). After `consecutive_failures` misses (shipped
+  templates: **3**) the state becomes `DEGRADED` and `on_degraded` runs
+  (templates ship `stop`, which tears down the tunnel). Proxies are always
+  started fresh, never resumed: Dante binds its external interface once at
+  startup, so a redial that recreates the device needs a restart.
 
 **Nothing re-dials automatically.** A dropped tunnel stops the proxies, resets
 the link, and waits for a human to `POST /start`. VPN gateways count connection
@@ -293,11 +302,12 @@ make run-forticlient
 
 ### CheckPoint VPN
 
-Requires `NET_ADMIN` only.
-
 ```bash
 docker run \
   --cap-add NET_ADMIN \
+  --device /dev/net/tun \
+  --security-opt systempaths=unconfined \
+  --init \
   -p 8080:8080 -p 1080:1080 -p 8888:8888 \
   -e VPN_TYPE=checkpoint \
   -e CHECKPOINT_VPN_SERVER=your.checkpoint.server \
@@ -336,6 +346,8 @@ orb sudo modprobe ppp
 docker run \
   --cap-add NET_ADMIN \
   --device /dev/ppp \
+  --security-opt systempaths=unconfined \
+  --init \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -p 8080:8080 -p 1080:1080 -p 8888:8888 \
   -e VPN_TYPE=forticlient \

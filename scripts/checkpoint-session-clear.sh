@@ -8,7 +8,8 @@
 #      SIGKILL also ends the background connect-retry flood that a stuck
 #      daemon can aim at the gateway's anti-DDoS counter.
 #
-# At most ONE gateway round-trip, either outcome. Always exits 0 — this is a
+# A disconnect may contact the gateway when the daemon is live (exact cost
+# unmeasured); if the daemon is stuck, zero gateway contact. Always exits 0 — this is a
 # teardown path, and its callers are already the failure paths.
 set +e
 

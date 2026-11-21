@@ -6,8 +6,9 @@
 # Why rounds: UDP/DNS through the tunnel blips in bursts for the first
 # minutes after (re)connect — measured 2026-11-19: ~5 misses out of 18 at
 # 5 s spacing after a primed dial, clustered, gone within minutes. The
-# health loop stops proxies on the FIRST miss (fail-closed), so a single
-# dropped UDP query meant a 30 s proxy blackout. One round of nslookup is
+# health loop stops proxies on the SECOND consecutive miss (fail-closed);
+# under the old first-miss policy a single dropped UDP query meant a 30 s
+# proxy blackout. One round of nslookup is
 # already 2 queries (-retry=1); ${DNS_PROBE_ROUNDS:-3} rounds with 1 s gaps
 # means the probe only reports failure after ~6 queries spread over ~20 s —
 # real trouble still fails, blips don't.

@@ -141,7 +141,7 @@ def test_backoff(tmp: str):
     b.note_dial_started(t0)
 
     d = b.note_failure(CLASS_IPC, t0 + 1)
-    check("ipc failure imposes no gateway cooldown", d == 0.0)
+    check("ipc imposes no gateway cooldown when ipc_cooldown=0", d == 0.0)
     check("ipc marks the daemon suspect", b.daemon_suspect is True)
     check("ipc does not count against the gateway budget", b.fail_count == 0)
     check(

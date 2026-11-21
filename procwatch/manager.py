@@ -1108,8 +1108,9 @@ class ProcManager:
         )
 
     async def _on_healthy_hook(self):
-        """Runs when health turns OK, before proxies start. Reloads dnsmasq so the
-        resolvers follow the tunnel rather than the connect script's timing."""
+        """Runs pre-link after a successful dial and on health recovery.
+        Reloads dnsmasq so the resolvers follow the tunnel rather than the
+        connect script's timing."""
         cmd = self.cfg.health.on_healthy
         if not cmd:
             return
@@ -1206,7 +1207,7 @@ class ProcManager:
                         self._consecutive_failures = 0
                     if recovered:
                         # Health came back: reload DNS, then bring the proxies
-                        # up again. They were stopped on the first failure.
+                        # up again. They were stopped on the second consecutive miss.
                         logger.info(
                             "health recovered — reloading DNS and restarting proxies"
                         )

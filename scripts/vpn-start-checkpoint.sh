@@ -67,8 +67,9 @@ set password $env(CHECKPOINT_VPN_PASSWORD)
 # rate limit. 45s of gateway silence is treated as a block, not as patience.
 set timeout  45
 
-# One connect per /start, and nothing else touches the gateway. No pre-flight
-# probe, no retry: the gateway's DDoS protection counts connection attempts
+# One connect per /start, plus a disconnect if the daemon is already live
+# (exact cost unmeasured). No pre-flight probe, no retry: the gateway's
+# DDoS protection counts connection attempts
 # (~4 dials/min observed ceiling), and automated probing is what gets a
 # source IP blocked. Pacing — minimum dial spacing, escalating cooldown
 # after failures, the OTP reuse guard — is enforced by ProcWatch's gateway
