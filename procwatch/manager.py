@@ -9,15 +9,13 @@ import re
 from collections import deque
 from dataclasses import dataclass
 from enum import Enum
-from typing import Callable, Iterable, Optional, TypedDict, cast
+from typing import Callable, Iterable, Optional, TypedDict
 
 from config import AppConfig, ProcConfig, ProxyConfig
 from gateway import (
-    CLASS_IPC,
     CLASS_LINK,
     CLASS_USAGE,
     GatewayBudget,
-    GatewaySnapshotDict,
     classify_start_output,
 )
 

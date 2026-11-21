@@ -1,0 +1,3 @@
+# Development dependencies (host-side only; not shipped into the image).
+# ruff — linting and static analysis
+ruff

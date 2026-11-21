@@ -5,6 +5,8 @@
 #   dns-overlay.sh apply   # write the zone servers, reload dnsmasq
 #   dns-overlay.sh clear   # drop them again when the tunnel goes away
 #
+# Exit codes: 0 = success; 2 = usage error (missing/invalid args).
+#
 # VPN_DNS_SERVERS  corporate resolvers, comma separated
 # VPN_DNS_ZONES    zones they are authoritative for, comma separated
 #

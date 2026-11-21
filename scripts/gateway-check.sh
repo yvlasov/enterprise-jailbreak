@@ -8,7 +8,11 @@
 #
 #   gateway-check.sh           # uses the configured server
 #   gateway-check.sh host port
-set +e
+#
+# Exit codes: 0 = gateway accepting; 1 = not accepting; 2 = usage error or
+# unconfigured (no server env var).
+#
+#   gateway-check.sh           # uses the configured server
 
 HOST="${1:-${CHECKPOINT_VPN_SERVER:-${FORTI_VPN_HOST:-}}}"
 PORT="${2:-${CHECKPOINT_VPN_PORT:-${FORTI_VPN_PORT:-443}}}"

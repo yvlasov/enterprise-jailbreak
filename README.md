@@ -203,6 +203,15 @@ Three tools for troubleshooting — all manual, none called automatically.
 | `gateway-measure.sh` | host-side (`tools/`) | SYN counting to the gateway through a container | `NAME=<container> tools/gateway-measure.sh start [secs]` then `mark <label>` / `report` |
 | `tunnel-diagnose.sh` | in-image (`/opt/vpn/`) | Tunnel health sampling (RTT, DNS, retrans, cwnd) | `docker exec <container> /opt/vpn/tunnel-diagnose.sh run [seconds] [outdir]` then `summary <outdir>` |
 
+### Exit codes
+
+| Script | 0 | 1 | 2 |
+|---|---|---|---|
+| `dns-overlay.sh` | apply/clear succeeded | — | missing/invalid args |
+| `dns-probe.sh` | DNS answering (or TCP connect in lenient mode) | DNS probe failed (no answer, no TCP connect) | missing name/resolver |
+| `gateway-check.sh` | gateway accepting TCP | gateway not accepting TCP | no server configured |
+| `proxy-run.sh` | graceful stop (TERM/INT) | — | — |
+
 `gateway-check.sh` reports whether the gateway is accepting TCP. It is
 manual only — nothing in the image calls it, deliberately.
 

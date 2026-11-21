@@ -20,6 +20,7 @@ import os
 import shutil
 import signal
 import socket
+import subprocess
 import sys
 import tempfile
 import time
@@ -45,9 +46,7 @@ PROXY_PORT = int(os.environ.get("SMOKE_PROXY_PORT", "18099"))
 
 async def port_open(port: int = PROXY_PORT) -> bool:
     try:
-        _, writer = await asyncio.wait_for(
-            asyncio.open_connection("127.0.0.1", port), timeout=1
-        )
+        _, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), timeout=1)
         writer.close()
         return True
     except Exception:
@@ -146,7 +145,6 @@ async def test_auto_restart_blocked_by_arg(flag: str):
     generate one. Pre-fix: the check was a no-op because auto_restart was False.
     Post-fix: auto_restart is True but _can_auto_start returns False → no redial."""
     section("CLN-08: auto_restart with arg_required blocks redial")
-    marker = tempfile.mktemp()
     cfg = base_config(flag, health_cmd="false")
     cfg.proc.health.auto_restart = True
     cfg.proc.health.auto_restart_backoff = 1
@@ -267,9 +265,7 @@ async def test_totp(flag: str):
     cfg.proc.start.totp_secret_env = "SMOKE_TOTP"
     m = ProcManager(cfg)
     code = m._resolve_arg(None)
-    check(
-        f"generated a 6-digit code ({code})", code and len(code) == 6 and code.isdigit()
-    )
+    check(f"generated a 6-digit code ({code})", code and len(code) == 6 and code.isdigit())
     check("unattended re-dial possible with a seed", m._can_auto_start())
     del os.environ["SMOKE_TOTP"]
     check("and impossible without one", not m._can_auto_start())
@@ -527,9 +523,7 @@ async def test_gateway_budget(flag: str):
     os.environ["GATEWAY_IPC_COOLDOWN"] = "0"  # ipc pacing tested in unit tests
     try:
         cfg = base_config(flag)
-        cfg.proc.start.command = (
-            "echo dialing; echo 'ERROR: [noanswer] gateway silent'; exit 1"
-        )
+        cfg.proc.start.command = "echo dialing; echo 'ERROR: [noanswer] gateway silent'; exit 1"
         m = ProcManager(cfg)
         check("governor enabled from env", m.gateway is not None)
         r1 = await m.start()
@@ -551,9 +545,7 @@ async def test_gateway_budget(flag: str):
 
         # ipc = stuck daemon: recovered LOCALLY, so no gateway cooldown.
         cfg2 = base_config(flag)
-        cfg2.proc.start.command = (
-            "echo dialing; echo 'ERROR: [ipc] daemon stuck'; exit 1"
-        )
+        cfg2.proc.start.command = "echo dialing; echo 'ERROR: [ipc] daemon stuck'; exit 1"
         m3 = ProcManager(cfg2)
         m3.gateway.cooldown_until = 0.0  # out of the noanswer window
         r3 = await m3.start()
@@ -563,9 +555,7 @@ async def test_gateway_budget(flag: str):
 
         # OTP reuse: one code may answer exactly one challenge.
         r4 = await m3.start(arg="123456")
-        check(
-            f"ipc does not block the next dial (rc={r4.returncode})", r4.returncode == 1
-        )
+        check(f"ipc does not block the next dial (rc={r4.returncode})", r4.returncode == 1)
         r5 = await m3.start(arg="123456")
         check(
             f"same OTP inside the reuse window is refused (rc={r5.returncode})",
@@ -630,9 +620,7 @@ async def test_proxy_double_start():
     check("first start ok", ok1)
     check("second start does not re-spawn (same pid)", ok2 and pid1 == pid2)
     await r.stop()
-    check(
-        "stop leaves it not-RUNNING", r.state in (ProxyState.STOPPED, ProxyState.FAILED)
-    )
+    check("stop leaves it not-RUNNING", r.state in (ProxyState.STOPPED, ProxyState.FAILED))
     check("daemon group is actually gone", not r._group_alive())
 
 
@@ -641,9 +629,7 @@ async def test_degrade_stop_uptime(flag: str):
     that was stopped must not keep showing a green uptime."""
     section("on_degraded stop clears uptime in DEGRADED")
     m = ProcManager(
-        base_config(
-            flag, health_cmd="false", on_degraded="stop", consecutive_failures=1
-        )
+        base_config(flag, health_cmd="false", on_degraded="stop", consecutive_failures=1)
     )
     await m.start()
     check("came up RUNNING with uptime", m.status().uptime is not None)
@@ -752,8 +738,7 @@ async def test_live_buffer_bounded(flag: str):
     )
     check(
         f"per-proxy log kept output, bounded (got {len(runner._log)})",
-        0 < len(runner._log) <= 200
-        and any("proxy connection 2999" in ln for ln in runner._log),
+        0 < len(runner._log) <= 200 and any("proxy connection 2999" in ln for ln in runner._log),
     )
 
     async def collect() -> list[str]:
@@ -777,7 +762,7 @@ async def test_start_during_stop(flag: str):
     section("/start during STOPPING is a no-op")
     marker = tempfile.mktemp()
     stop_marker = tempfile.mktemp()  # fresh marker to detect STOPPING-phase dial
-    slow_stop = f"sleep 2; echo stopped"
+    slow_stop = "sleep 2; echo stopped"
     dial_cmd = f"echo dialing; echo ready; touch {marker}"
     cfg = base_config(flag)
     cfg.proc.stop.command = slow_stop
@@ -801,9 +786,7 @@ async def test_start_during_stop(flag: str):
     r = await m.start()
     check(f"start returned rc 0 (got {r.returncode})", r.returncode == 0)
     check("start message says 'stop in progress'", "stop in progress" in r.combined)
-    check(
-        "reset/dial stub NOT invoked during STOPPING", not os.path.exists(stop_marker)
-    )
+    check("reset/dial stub NOT invoked during STOPPING", not os.path.exists(stop_marker))
     check("state still STOPPING (start was no-op)", m.status().state == State.STOPPING)
 
     await stop_task
@@ -860,9 +843,7 @@ async def test_arg_required(flag: str):
     cfg.proc.start.arg_required = True
     m1 = ProcManager(cfg)
     r1 = await m1.start(None)
-    check(
-        f"rc 2 when arg required but missing (got {r1.returncode})", r1.returncode == 2
-    )
+    check(f"rc 2 when arg required but missing (got {r1.returncode})", r1.returncode == 2)
     check("message says argument required", "argument required" in r1.combined)
     check("state stays STOPPED (no churn)", m1.status().state == State.STOPPED)
     check(
@@ -963,9 +944,7 @@ async def test_escaped_proxy():
     runner._pgid = None
     runner._proc = None
     await runner.stop()
-    check(
-        "stop → FAILED (can't kill escaped listener)", runner.state == ProxyState.FAILED
-    )
+    check("stop → FAILED (can't kill escaped listener)", runner.state == ProxyState.FAILED)
 
     # Now try start — should refuse
     ok2 = await runner.start()
@@ -1011,9 +990,7 @@ async def test_failed_dial_teardown(flag: str):
     st = m.status()
     check(f"state FAILED (got {st.state.value})", st.state == State.FAILED)
     check("stop command ran on failed dial", os.path.exists(stop_marker))
-    check(
-        "proxies stopped on failed dial", st.proxies[0]["state"] == ProxyState.STOPPED
-    )
+    check("proxies stopped on failed dial", st.proxies[0]["state"] == ProxyState.STOPPED)
     check("action log has 'stop' entry", "stop" in st.action_logs)
     shutil.rmtree(tmpdir, ignore_errors=True)
 
@@ -1052,14 +1029,10 @@ async def test_teardown_consistency(flag: str):
 
     # --- degrade with on_degraded=stop logs 'stop' ---
     m_degrade_stop = ProcManager(
-        base_config(
-            flag, health_cmd="false", on_degraded="stop", consecutive_failures=1
-        )
+        base_config(flag, health_cmd="false", on_degraded="stop", consecutive_failures=1)
     )
     await m_degrade_stop.start()
-    check(
-        "degrade(stop): came up RUNNING", m_degrade_stop.status().state == State.RUNNING
-    )
+    check("degrade(stop): came up RUNNING", m_degrade_stop.status().state == State.RUNNING)
     await wait_for(lambda: m_degrade_stop.status().state == State.DEGRADED)
     st_ds = m_degrade_stop.status()
     check(
@@ -1068,16 +1041,12 @@ async def test_teardown_consistency(flag: str):
     )
     check("degrade(stop): action log has 'stop'", "stop" in st_ds.action_logs)
     # counters preserved on degrade
-    check(
-        "degrade(stop): consecutive_failures preserved", st_ds.consecutive_failures >= 1
-    )
+    check("degrade(stop): consecutive_failures preserved", st_ds.consecutive_failures >= 1)
     await m_degrade_stop.stop()
 
     # --- degrade with on_degraded=reset logs 'reset' ---
     m_degrade_reset = ProcManager(
-        base_config(
-            flag, health_cmd="false", on_degraded="reset", consecutive_failures=1
-        )
+        base_config(flag, health_cmd="false", on_degraded="reset", consecutive_failures=1)
     )
     await m_degrade_reset.start()
     check(
@@ -1095,7 +1064,7 @@ async def test_teardown_consistency(flag: str):
 
     # --- failed dial logs 'stop' ---
     tmpdir = tempfile.mkdtemp(prefix="smoke-bug10-cons.")
-    fail_dial = f"echo dialing; echo 'ERROR: fail'; exit 1"
+    fail_dial = "echo dialing; echo 'ERROR: fail'; exit 1"
     cfg_fail = base_config(flag)
     cfg_fail.proc.start.command = fail_dial
     cfg_fail.proc.start.failure_match = "ERROR:"
@@ -1277,7 +1246,6 @@ async def test_usage_classification():
 def test_procmanager_usage_exemption():
     """CLN-07: ProcManager._record_dial_failure exempts CLASS_USAGE from cooldown."""
     section("CLN-07: manager exempts usage class from cooldown")
-    from gateway import CLASS_USAGE
 
     tmpdir = tempfile.mkdtemp(prefix="smoke-cln07.")
     state = os.path.join(tmpdir, "state.json")
@@ -1331,8 +1299,7 @@ def test_refusal_mapping():
     check("rc 75 → 429", sc == 429)
     check(
         "429 detail carries retry_after + message",
-        body["detail"]["retry_after"] == 13
-        and body["detail"]["message"] == "cooldown msg",
+        body["detail"]["retry_after"] == 13 and body["detail"]["message"] == "cooldown msg",
     )
     sc2, body2 = rc_to_http(RC_OTP_REUSED, "reuse msg")
     check("rc 76 → 429", sc2 == 429)
@@ -1377,7 +1344,7 @@ def test_entrypoint_no_mutation():
 
     content = (REPO / "entrypoint.sh").read_text()
     line = next(
-        l for l in content.splitlines() if "log_martians" in l and l.startswith("if !")
+        line for line in content.splitlines() if "log_martians" in line and line.startswith("if !")
     )
     cond = line[len("if ! ") :].rstrip()
     if cond.endswith("; then"):
@@ -1391,6 +1358,98 @@ def test_entrypoint_no_mutation():
         with open(fake) as f:
             val = f.read().strip()
         check("sysctl value unchanged by writability probe", val == "1")
+
+
+def test_exit_codes():
+    """FEA-10: documented exit-code contract — usage errors → 2, unconfigured
+    gateway-check → 2, probe no-args → 2. Scripts with absolute /opt/vpn
+    deps (dns-overlay, proxy-run, vpn-*) cannot run host-side; their codes
+    are documented in headers but not faked here."""
+    section("FEA-10: exit-code contract tests")
+    # dns-overlay.sh: no args → 2
+    r = subprocess.run(
+        ["bash", str(REPO / "scripts" / "dns-overlay.sh")],
+        capture_output=True,
+        text=True,
+    )
+    check("dns-overlay.sh no-arg → 2", r.returncode == 2)
+    # dns-overlay.sh: bogus arg → 2
+    r = subprocess.run(
+        ["bash", str(REPO / "scripts" / "dns-overlay.sh"), "bogus"],
+        capture_output=True,
+        text=True,
+    )
+    check("dns-overlay.sh bogus → 2", r.returncode == 2)
+    # gateway-check.sh: no server env → 2
+    env = os.environ.copy()
+    env.pop("CHECKPOINT_VPN_SERVER", None)
+    env.pop("FORTI_VPN_HOST", None)
+    r = subprocess.run(
+        ["bash", str(REPO / "scripts" / "gateway-check.sh")],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    check("gateway-check.sh no-server → 2", r.returncode == 2)
+    # dns-probe.sh: no args → 2
+    r = subprocess.run(
+        ["bash", str(REPO / "scripts" / "dns-probe.sh")],
+        capture_output=True,
+        text=True,
+    )
+    check("dns-probe.sh no-args → 2", r.returncode == 2)
+
+
+def test_dns_probe_strict_flag():
+    """FEA-14: DNS_PROBE_REQUIRE_ANSWER=1 skips the bare TCP-connect rung.
+    With stubs that make nslookup/dig fail and timeout succeed (simulating
+    an open-but-silent TCP/53): default mode passes via connect rung (0),
+    strict mode skips it and fails (1)."""
+    section("FEA-14: DNS_PROBE_REQUIRE_ANSWER skips TCP-connect rung")
+    # Create a temporary bin with stubs on PATH
+    tmpbin = Path(tempfile.mkdtemp())
+    # stub nslookup → always fails
+    Path(tmpbin / "nslookup").write_text(
+        "#!/bin/sh\nexit 1\n",
+    )
+    # stub dig → always fails
+    Path(tmpbin / "dig").write_text(
+        "#!/bin/sh\nexit 1\n",
+    )
+    # stub timeout → always succeeds (simulates open TCP/53)
+    Path(tmpbin / "timeout").write_text("#!/bin/sh\nexit 0\n")
+    import stat
+
+    for f in Path(tmpbin).iterdir():
+        f.chmod(f.stat().st_mode | stat.S_IEXEC)
+
+    env = os.environ.copy()
+    env["PATH"] = str(tmpbin) + ":" + env.get("PATH", "")
+
+    probe = str(REPO / "scripts" / "dns-probe.sh")
+
+    # Default (lenient) mode: nslookup/dig fail, timeout succeeds → exit 0
+    r = subprocess.run(
+        ["bash", probe, "example.com", "10.0.0.1"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    check("default mode: TCP connect passes (exit 0)", r.returncode == 0)
+
+    # Strict mode: same stubs, but DNS_PROBE_REQUIRE_ANSWER=1 skips connect → exit 1
+    r = subprocess.run(
+        ["bash", probe, "example.com", "10.0.0.1"],
+        capture_output=True,
+        text=True,
+        env={**env, "DNS_PROBE_REQUIRE_ANSWER": "1"},
+    )
+    check("strict mode: TCP connect skipped, probe fails (exit 1)", r.returncode == 1)
+
+    # Clean up
+    import shutil
+
+    shutil.rmtree(tmpbin, ignore_errors=True)
 
 
 async def main() -> int:
@@ -1443,6 +1502,8 @@ async def main() -> int:
         test_procmanager_usage_exemption()
         test_bash_n_scripts()
         test_entrypoint_no_mutation()
+        test_exit_codes()
+        test_dns_probe_strict_flag()
     finally:
         if os.path.exists(flag):
             os.remove(flag)

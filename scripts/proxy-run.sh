@@ -6,6 +6,8 @@
 #
 #   proxy-run.sh <name> <command> [args...]
 #
+# Exit codes: 0 = graceful stop (on TERM/INT); the loop never exits normally.
+#
 # Deliberately a foreground loop rather than a detached screen session:
 # ProcWatch owns this process, so it captures the proxy's output for the web UI
 # and the action log, and can stop the whole thing by process group when the

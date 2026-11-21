@@ -3,6 +3,9 @@
 # resolver (through the tunnel), bypassing dnsmasq — an answer is the proof
 # that the tunnel carries traffic.
 #
+# Exit codes: 0 = DNS answering (or TCP connect succeeds in lenient mode);
+# 1 = DNS probe failed; 2 = usage error (missing name/resolver).
+#
 # Why rounds: UDP/DNS through the tunnel blips in bursts for the first
 # minutes after (re)connect — measured 2026-11-19: ~5 misses out of 18 at
 # 5 s spacing after a primed dial, clustered, gone within minutes. The
@@ -14,8 +17,15 @@
 # real trouble still fails, blips don't.
 #
 # Budget: worst case ~26 s < the health loop's interval-1 timeout (29 s).
-# The link gate caps each probe at 10 s but re-runs it every 2 s for 60 s,
-# so the cap only trims an already-failing round.
+# The link gate caps each probe at probe_timeout (30 s in shipped templates)
+# and re-runs it every 2 s for 60 s, so the cap only trims an already-failing
+# round.
+#
+# DNS_PROBE_REQUIRE_ANSWER=1 — strict mode: skip the bare TCP-connect rung.
+# A resolver that accepts TCP but never answers DNS = probe FAIL.
+# Default (lenient): TCP connect alone passes the probe. Strict mode may
+# degrade busy-but-healthy tunnels more often; the lenient default is
+# deliberate to tolerate transient UDP starvation on congested tunnels.
 name="$1"
 resolver="$2"
 rounds="${3:-${DNS_PROBE_ROUNDS:-3}}"
@@ -45,9 +55,15 @@ if dig +tcp +time=2 +tries=1 "@${resolver}" "$name" >/dev/null 2>&1; then
     echo "[dns-probe] ok on TCP fallback (UDP starved under load)"
     exit 0
 fi
-if timeout 4 bash -c "echo > /dev/tcp/${resolver}/53" 2>/dev/null; then
-    echo "[dns-probe] ok on TCP connect fallback (no DNS answer even over TCP)"
-    exit 0
+# Strict mode (DNS_PROBE_REQUIRE_ANSWER=1): skip the bare TCP-connect rung.
+# A resolver that accepts TCP but never answers DNS = FAIL.
+# Lenient mode (default): TCP connect alone passes — tolerates busy-but-healthy
+# tunnels that starve UDP under load.
+if [ "${DNS_PROBE_REQUIRE_ANSWER:-0}" != "1" ]; then
+    if timeout 4 bash -c "echo > /dev/tcp/${resolver}/53" 2>/dev/null; then
+        echo "[dns-probe] ok on TCP connect fallback (no DNS answer even over TCP)"
+        exit 0
+    fi
 fi
 
 echo "[dns-probe] FAIL: $name @$resolver after $rounds UDP rounds + TCP fallback" >&2

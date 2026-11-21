@@ -78,8 +78,7 @@ def test_classify():
     )
     check(
         "auth marker",
-        classify_start_output("ERROR: [auth] gateway rejected the credentials")
-        == CLASS_AUTH,
+        classify_start_output("ERROR: [auth] gateway rejected the credentials") == CLASS_AUTH,
     )
     check(
         "noanswer marker",
@@ -105,8 +104,7 @@ def test_classify():
     )
     check(
         "DEBUG-wrapped marker classifies directly",
-        classify_start_output("DEBUG ... ERROR: [auth] gateway rejected ...")
-        == CLASS_AUTH,
+        classify_start_output("DEBUG ... ERROR: [auth] gateway rejected ...") == CLASS_AUTH,
     )
     check("pure debug noise still filtered", is_noise("DEBUG handshake started"))
 
@@ -122,8 +120,7 @@ def test_usage_classification():
     )
     check(
         "[usage] with Forti-style text classified",
-        classify_start_output("ERROR: [usage] FORTI_VPN_PASSWORD is not set")
-        == CLASS_USAGE,
+        classify_start_output("ERROR: [usage] FORTI_VPN_PASSWORD is not set") == CLASS_USAGE,
     )
     check(
         "[usage] survives noise filter",
@@ -191,16 +188,14 @@ def test_persistence(tmp: str):
     b2._load()
     check("cooldown deadline reloads", abs(b2.cooldown_until - b.cooldown_until) < 1e-9)
     check("fail ladder reloads", b2.fail_count == b.fail_count)
-    check(
-        "blocked countdown continues from the file", b2.blocked_seconds(t0 + 10) >= 50.0
-    )
+    check("blocked countdown continues from the file", b2.blocked_seconds(t0 + 10) >= 50.0)
 
     Path(tmp).write_text("{not json")
     b3 = make_budget(tmp)
     b3._load()
     check("corrupt state file falls back to a clean slate", b3.fail_count == 0)
 
-    with open(tmp) as f:
+    with open(tmp):
         mode = oct(os.stat(tmp).st_mode & 0o777)
     check("state file is 0600", mode == "0o600")
 
@@ -257,9 +252,7 @@ def test_range_validation(tmp: str):
         c = BudgetConfig.from_env()
         check("boundary: min_dial_interval=0 accepted", c.min_dial_interval == 0)
         check("boundary: cooldown_base>0 accepted", c.cooldown_base > 0)
-        check(
-            "boundary: cooldown_max>=cooldown_base", c.cooldown_max >= c.cooldown_base
-        )
+        check("boundary: cooldown_max>=cooldown_base", c.cooldown_max >= c.cooldown_base)
         check("boundary: cooldown_factor=1 accepted", c.cooldown_factor == 1)
         check("boundary: jitter=0 accepted", c.jitter == 0)
         check("boundary: otp_reuse_window>0 accepted", c.otp_reuse_window > 0)

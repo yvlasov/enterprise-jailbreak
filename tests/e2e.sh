@@ -5,6 +5,7 @@
 #
 #   tests/e2e.sh              # uses the already-built image
 #   BUILD=1 tests/e2e.sh      # build it first
+#   FIXTURE=<path> tests/e2e.sh  # use a different fixture YAML
 #
 # Requires Docker with NET_ADMIN. Exits 0 if every check passes.
 set -uo pipefail
@@ -12,7 +13,9 @@ set -uo pipefail
 IMAGE="${IMAGE:-yvlasov/enterprise-jailbreak}"
 NAME="${NAME:-ej-e2e}"
 API_PORT="${API_PORT:-18080}"
+FIXTURE="${FIXTURE:-tests/fixtures/procwatch-stub.yaml}"
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+FIXTURE_PATH="$REPO/$FIXTURE"
 
 pass=0; fail=0
 check() { if [ "$2" = 1 ]; then echo "  PASS  $1"; pass=$((pass+1)); else echo "  FAIL  $1"; fail=$((fail+1)); fi; }
@@ -42,7 +45,7 @@ docker run -d --name "$NAME" --platform ${PLATFORM:-linux/arm64} --cap-add NET_A
     -e FORTI_VPN_HEALTH_IP=127.0.0.1 \
     -e FORTI_VPN_DNS_PROBE=example.com \
     -e PROXY_ALLOW_CIDR='127.0.0.1/32' \
-    -v "$REPO/tests/fixtures/procwatch-stub.yaml:/config/procwatch-forticlient.yaml:ro" \
+    -v "$FIXTURE_PATH:/config/procwatch-forticlient.yaml:ro" \
     "$IMAGE" >/dev/null || { echo "failed to start container"; exit 1; }
 
 section "container boot"
@@ -95,6 +98,10 @@ check "/health reports not ready" \
     "$([ "$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:${API_PORT}/health")" = 503 ] && echo 1 || echo 0)"
 check "/alive still 200 (container is healthy, just not ready)" \
     "$([ "$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:${API_PORT}/alive")" = 200 ] && echo 1 || echo 0)"
+# After on_degraded:stop teardown, proxy processes must be gone (not just
+# sockets — the daemons themselves must have been killed).
+check "no orphan proxy processes after degrade" \
+    "$([ "$(docker exec "$NAME" sh -c "pgrep -x danted || true; pgrep -x tinyproxy || true" | wc -l)" -eq 0 ] && echo 1 || echo 0)"
 sleep 15   # the reset waits for the interface to disappear
 check "reset removed the stub tunnel interface" \
     "$(docker exec "$NAME" ip link show ppp0 >/dev/null 2>&1 && echo 0 || echo 1)"

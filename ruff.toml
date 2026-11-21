@@ -1,0 +1,9 @@
+# Ruff configuration for enterprise-jailbreak.
+# Select: E/W (pycodestyle errors/warnings), F (pyflakes).
+# No formatting — `ruff format` is not run tree-wide.
+target-version = "py312"
+line-length = 100
+exclude = [".venv", ".agent", ".ruff_cache"]
+
+[lint]
+select = ["E", "F", "W"]
