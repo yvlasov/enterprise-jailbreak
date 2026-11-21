@@ -322,6 +322,23 @@ class ProxyRunner:
         ):
             logger.info("proxy %s: start while already running — no-op", self.cfg.name)
             return True
+        # BUG-17: a FAILED proxy whose daemon escaped every kill must not be
+        # re-spawned over the old listener — _wait_ready probes the port and
+        # declares the new generation RUNNING even though the port belongs to
+        # the escaped daemon. Kill again and refuse if it still serves.
+        if self.state == ProxyState.FAILED and await self._still_serving():
+            logger.warning(
+                "proxy %s: FAILED but still serving — killing before re-spawn",
+                self.cfg.name,
+            )
+            await self._kill()
+            if await self._still_serving():
+                self.last_error = (
+                    f"port {self.cfg.listen} still serving after kill — "
+                    "refusing to spawn over escaped daemon"
+                )
+                logger.error("proxy %s: %s", self.cfg.name, self.last_error)
+                return False
         return await self._spawn()
 
     async def stop(self):
@@ -729,7 +746,10 @@ class ProcManager:
                 State.STARTING,
                 State.RESETTING,
                 State.LINKING,
+                State.STOPPING,
             ):
+                if self._state == State.STOPPING:
+                    return CommandResult(0, "", "stop in progress", "stop in progress")
                 return CommandResult(0, "", "already running", "already running")
             # Budget before state: a blocked dial must not churn RESETTING and
             # must not consume the attempt the cooldown is protecting.

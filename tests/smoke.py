@@ -19,6 +19,7 @@ import asyncio
 import os
 import shutil
 import signal
+import socket
 import sys
 import tempfile
 import time
@@ -651,6 +652,158 @@ async def test_live_buffer_bounded(flag: str):
     await m.stop()
 
 
+async def test_start_during_stop(flag: str):
+    """BUG-05: /start during STOPPING must be a no-op — the stop's lock-free
+    window (proxies.stop_all + stop command) must not let a racing start
+    claim RESETTING and dial. Pre-fix: start passes the guard, invokes
+    reset/dial, then the stop's locked section kills the new client.
+    Post-fix: start returns rc 0 with 'stop in progress' message."""
+    section("/start during STOPPING is a no-op")
+    marker = tempfile.mktemp()
+    stop_marker = tempfile.mktemp()  # fresh marker to detect STOPPING-phase dial
+    slow_stop = f"sleep 2; echo stopped"
+    dial_cmd = f"echo dialing; echo ready; touch {marker}"
+    cfg = base_config(flag)
+    cfg.proc.stop.command = slow_stop
+    cfg.proc.start.command = dial_cmd
+    cfg.proc.start.ready_match = "ready"
+    m = ProcManager(cfg)
+
+    # Initial start creates the marker; remove it so a STOPPING-phase dial
+    # can be detected by a *fresh* marker (avoids false-positive from stale
+    # file).
+    await m.start()
+    if os.path.exists(marker):
+        os.remove(marker)
+
+    # Launch stop as a background task, then call start while STOPPING
+    stop_task = asyncio.create_task(m.stop())
+    await wait_for(lambda: m.status().state == State.STOPPING, timeout=5)
+
+    # Temporarily swap the dial command to write stop_marker
+    cfg.proc.start.command = f"echo dialing; echo ready; touch {stop_marker}"
+    r = await m.start()
+    check(f"start returned rc 0 (got {r.returncode})", r.returncode == 0)
+    check("start message says 'stop in progress'", "stop in progress" in r.combined)
+    check(
+        "reset/dial stub NOT invoked during STOPPING", not os.path.exists(stop_marker)
+    )
+    check("state still STOPPING (start was no-op)", m.status().state == State.STOPPING)
+
+    await stop_task
+    check("stop completed, state STOPPED", m.status().state == State.STOPPED)
+
+    # Restore original dial command for the post-stop start
+    cfg.proc.start.command = dial_cmd
+    r2 = await m.start()
+    check("post-stop start succeeds (rc 0)", r2.returncode == 0)
+    check("dial stub invoked on the real start", os.path.exists(marker))
+    check("state is RUNNING after real start", m.status().state == State.RUNNING)
+    await m.stop()
+    for p in (marker, stop_marker):
+        if os.path.exists(p):
+            os.remove(p)
+
+
+async def test_escaped_proxy():
+    """BUG-17: a FAILED proxy whose daemon escaped every kill must not be
+    re-spawned over the old listener. Pre-fix: _spawn overwrites handles,
+    _wait_ready probes the old port → RUNNING (double generation).
+    Post-fix: kill attempt, still serving → refused, state FAILED."""
+    section("FAILED-but-serving proxy is not re-spawned over escaped daemon")
+
+    # Pick a free loopback port for the escaped listener
+    probe_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe_sock.bind(("127.0.0.1", 0))
+    listener_port = probe_sock.getsockname()[1]
+    probe_sock.close()
+
+    spawn_marker = tempfile.mktemp()
+    pid_file = tempfile.mktemp()
+
+    # Python listener script: asyncio TCP server that writes a marker and
+    # keeps the port open.  Runs as a background job of the shell wrapper.
+    listener_py = tempfile.NamedTemporaryFile(suffix=".py", mode="w", delete=False)
+    listener_py.write(
+        f"import asyncio\n"
+        f"PORT = {listener_port}\n"
+        f'MARKER = "{spawn_marker}"\n'
+        f"async def handle(r, w):\n"
+        f"    w.close()\n"
+        f"async def main():\n"
+        f"    server = await asyncio.start_server(handle, '127.0.0.1', PORT)\n"
+        f'    open(MARKER, "w").write("1")\n'
+        f"    await asyncio.Event().wait()\n"
+        f"asyncio.run(main())\n"
+    )
+    listener_py.close()
+
+    # Shell wrapper: backgrounds the Python listener (nohup to survive exit),
+    # waits for the port, then exits.  The wrapper is `sh` so pkill -x sh
+    # won't hit the python3 listener.
+    wrapper_sh = tempfile.NamedTemporaryFile(suffix=".sh", mode="w", delete=False)
+    wrapper_sh.write(
+        "#!/bin/sh\n"
+        f"nohup {sys.executable} {listener_py.name} &\n"
+        f"echo $! > {pid_file}\n"
+        "for i in $(seq 1 20); do\n"
+        "  sleep 0.25\n"
+        "  if " + sys.executable + " -c "
+        '"import socket; socket.create_connection(('
+        '"127.0.0.1", ' + str(listener_port) + ')).close()" 2>/dev/null; then\n'
+        "    exit 0\n"
+        "  fi\n"
+        "done\n"
+        "exit 1\n"
+    )
+    wrapper_sh.close()
+
+    cfgp = ProxyConfig(
+        name="escaped-stub",
+        command=f"sh {wrapper_sh.name}",
+        listen=listener_port,
+        listen_host="127.0.0.1",
+        ready_timeout=5,
+    )
+    runner = ProxyRunner(cfgp)
+
+    # Start → RUNNING (wrapper exits, Python listener keeps port open)
+    ok1 = await runner.start()
+    check("first start succeeds", ok1)
+    check("state is RUNNING", runner.state == ProxyState.RUNNING)
+    spawn_count_1 = 1 if os.path.exists(spawn_marker) else 0
+
+    # Simulate escape: tracking lost (wrapper exited, listener detached)
+    runner._pgid = None
+    runner._proc = None
+    await runner.stop()
+    check(
+        "stop → FAILED (can't kill escaped listener)", runner.state == ProxyState.FAILED
+    )
+
+    # Now try start — should refuse
+    ok2 = await runner.start()
+    check("start refused (still serving)", not ok2)
+    check("state remains FAILED", runner.state == ProxyState.FAILED)
+    check("last_error mentions escaped daemon", "escaped" in (runner.last_error or ""))
+    spawn_count_2 = 1 if os.path.exists(spawn_marker) else 0
+    check("no second spawn (marker unchanged)", spawn_count_2 == spawn_count_1)
+
+    # Clean up: kill the escaped Python listener (it outlived every kill by
+    # design), then remove temp files. Without this the listener leaks and
+    # holds its port after every suite run.
+    if os.path.exists(pid_file):
+        with open(pid_file) as f:
+            pid = int(f.read().strip())
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    for p in (spawn_marker, pid_file, listener_py.name, wrapper_sh.name):
+        if os.path.exists(p):
+            os.remove(p)
+
+
 async def main() -> int:
     if await port_open():
         print(
@@ -680,6 +833,8 @@ async def main() -> int:
         await test_session_ttl(flag)
         await test_failure_match_no_hang()
         await test_live_buffer_bounded(flag)
+        await test_start_during_stop(flag)
+        await test_escaped_proxy()
     finally:
         if os.path.exists(flag):
             os.remove(flag)
