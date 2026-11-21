@@ -38,7 +38,7 @@
   }
 
   html, body {
-    height: 100%;
+    min-height: 100%;
     background: var(--bg);
     color: var(--text);
     font-family: var(--sans);
@@ -191,13 +191,26 @@
   }
 
   .pill .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--gray); flex-shrink: 0; }
-  .pill.RUNNING  { color: var(--green); border-color: rgba(34,197,94,0.3); }
-  .pill.RUNNING  .dot { background: var(--green); }
-  .pill.STARTING { color: var(--blue);  border-color: rgba(59,130,246,0.3); }
-  .pill.STARTING .dot { background: var(--blue); animation: blink 1s ease-in-out infinite; }
-  .pill.FAILED   { color: var(--red);   border-color: rgba(239,68,68,0.3); }
-  .pill.FAILED   .dot { background: var(--red); }
   .pill .port { color: var(--text-muted); }
+
+  /* Colour follows the TCP port: green when the health check can connect to it,
+     red when it cannot. Click to kill the proxy — the supervisor restarts it. */
+  button.pill {
+    font-family: var(--mono);
+    cursor: pointer;
+    transition: all 0.15s;
+  }
+  button.pill:hover:not(:disabled) { background: #202028; }
+  button.pill:active:not(:disabled) { transform: scale(0.97); }
+  button.pill:disabled { opacity: 0.45; cursor: not-allowed; }
+  button.pill.loading .dot { animation: blink 0.6s ease-in-out infinite; }
+
+  .pill.up      { color: var(--green); border-color: rgba(34,197,94,0.35); }
+  .pill.up      .dot { background: var(--green); }
+  .pill.down    { color: var(--red);   border-color: rgba(239,68,68,0.35); }
+  .pill.down    .dot { background: var(--red); }
+  .pill.pending { color: var(--blue);  border-color: rgba(59,130,246,0.3); }
+  .pill.pending .dot { background: var(--blue); animation: blink 1s ease-in-out infinite; }
 
   /* ── metrics row ── */
   .metrics {
@@ -234,12 +247,19 @@
   .metric-value.muted  { color: var(--text-muted); }
 
   /* ── controls ── */
+  /* Sticky: expanded accordions can make the card far taller than the viewport,
+     and Stop / Restart must stay reachable without scrolling back up. */
   .controls {
+    position: sticky;
+    top: 0;
+    z-index: 5;
+    background: var(--surface);
     padding: 16px 24px;
     display: flex;
     flex-direction: column;
     gap: 12px;
     border-bottom: 1px solid var(--border);
+    box-shadow: 0 4px 12px -8px rgba(0,0,0,0.9);
   }
 
   .arg-row {
@@ -275,6 +295,15 @@
   .btn-row {
     display: flex;
     gap: 8px;
+  }
+
+  /* one line for the gateway budget: countdown + what it is doing about it */
+  .gw-note {
+    display: none;
+    font-size: 11.5px;
+    color: #f59e0b;
+    line-height: 1.45;
+    padding-top: 6px;
   }
 
   .btn {
@@ -394,7 +423,9 @@
     transition: max-height 0.25s ease;
   }
 
-  .accordion-body.open { max-height: 400px; }
+  /* Open panels size to their content rather than a fixed 400px, so output is
+     not trapped behind an inner scrollbar. */
+  .accordion-body.open { max-height: none; }
 
   .accordion-body pre {
     margin: 0 16px 12px;
@@ -407,8 +438,6 @@
     color: #a0a0b8;
     white-space: pre-wrap;
     word-break: break-all;
-    max-height: 340px;
-    overflow-y: auto;
     line-height: 1.6;
   }
 
@@ -430,7 +459,7 @@
     color: #a0a0b8;
     white-space: pre-wrap;
     word-break: break-all;
-    max-height: 340px;
+    max-height: 45vh;
     overflow-y: auto;
     line-height: 1.6;
     display: none;
@@ -441,6 +470,7 @@
   .live-terminal::-webkit-scrollbar-thumb  { background: var(--border2); border-radius: 2px; }
 
   .live-header {
+    width: 100%;
     padding: 11px 24px;
     display: flex;
     align-items: center;
@@ -449,7 +479,21 @@
     font-size: 12px;
     color: var(--text-muted);
     font-weight: 500;
+    background: none;
+    border-left: none; border-right: none; border-bottom: none;
+    cursor: pointer;
+    font-family: var(--sans);
+    text-align: left;
+    transition: color 0.15s, background 0.15s;
   }
+  .live-header:hover { color: var(--text-dim); background: rgba(255,255,255,0.02); }
+  .live-header .chevron {
+    width: 14px; height: 14px;
+    transition: transform 0.2s;
+    flex-shrink: 0;
+    margin-left: auto;
+  }
+  .live-header.open .chevron { transform: rotate(90deg); }
   .live-dot {
     width: 6px; height: 6px;
     border-radius: 50%;
@@ -549,13 +593,16 @@
         <span class="btn-label">Restart</span>
       </button>
     </div>
+    <div class="gw-note" id="gwNote"></div>
   </div>
 
   <div id="liveSection" style="display:none">
-    <div class="live-header">
+    <button class="live-header open" id="liveHeader" onclick="toggleLive()">
       <div class="live-dot" id="liveDot"></div>
       <span id="liveLabel">live output</span>
-    </div>
+      <svg class="chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2"
+           stroke-linecap="round" stroke-linejoin="round"><polyline points="6 4 10 8 6 12"/></svg>
+    </button>
     <pre class="live-terminal active" id="liveTerminal"></pre>
   </div>
 
@@ -572,6 +619,8 @@ let openAccordions = new Set();
 let lastData = null;
 let argRequired = false;
 let liveSource = null;
+let gw = null;          // last /status gateway snapshot, or null
+let gwAt = 0;           // when it was fetched (local clock)
 
 // ── live output stream ────────────────────────────────────────────────────────
 
@@ -590,6 +639,14 @@ function startLiveStream() {
     terminal.scrollTop = terminal.scrollHeight;
   };
   liveSource.onerror = () => stopLiveStream();
+}
+
+function toggleLive() {
+  const term = document.getElementById('liveTerminal');
+  const head = document.getElementById('liveHeader');
+  const open = term.classList.toggle('active');
+  head.classList.toggle('open', open);
+  document.getElementById('liveLabel').textContent = open ? 'live output' : 'live output (folded)';
 }
 
 function stopLiveStream() {
@@ -640,6 +697,9 @@ document.getElementById('argInput').addEventListener('keydown', (e) => {
 function render(data) {
   lastData = data;
   argRequired = !!data.arg_required;
+  gw = data.gateway || null;
+  gwAt = Date.now();
+  renderGateway();
 
   const argInput = document.getElementById('argInput');
   argInput.placeholder = argRequired
@@ -683,17 +743,76 @@ function render(data) {
   renderLogs(data.action_logs);
 }
 
+// Gateway budget display. Between polls the countdown is driven by the local
+// clock, so the number never jumps in 5s steps while you watch it.
+function renderGateway() {
+  const note = document.getElementById('gwNote');
+  const btnStart = document.getElementById('btnStart');
+  const btnRestart = document.getElementById('btnRestart');
+  if (!gw) { note.style.display = 'none'; return; }
+  const rem = Math.max(0, gw.blocked_for - (Date.now() - gwAt) / 1000);
+  const blocked = rem > 0.5;
+  let text = '';
+  if (blocked) text = `gateway cooldown — dial available in ${Math.ceil(rem)}s`
+    + ` (last failure: ${gw.last_class}); repeating dials digs the block deeper`;
+  if (gw.daemon_suspect) text += (text ? ' · ' : '')
+    + 'daemon stuck — next start restarts it locally, without gateway contact. '
+    + 'Known pattern here: the FIRST dial after a stall often dies at ~90% '
+    + 'while the gateway provisions the session — one retry with a fresh code succeeds.';
+  note.textContent = text;
+  note.style.display = text ? 'block' : 'none';
+  if (blocked) {
+    btnStart.disabled = true;
+    btnRestart.disabled = true;
+  } else if (!btnStart.classList.contains('loading')
+             && !btnRestart.classList.contains('loading')) {
+    btnStart.disabled = false;
+    btnRestart.disabled = false;
+  }
+}
+setInterval(renderGateway, 1000);
+
 function renderProxies(proxies) {
   const strip = document.getElementById('proxyStrip');
   const wrap  = document.getElementById('proxyPills');
   if (!proxies.length) { strip.style.display = 'none'; return; }
   strip.style.display = 'flex';
+
   wrap.innerHTML = proxies.map(p => {
-    const title = p.last_error ? ' title="' + escapeHtml(p.last_error) + '"' : '';
-    const port  = p.listen ? '<span class="port">:' + p.listen + '</span>' : '';
-    const rst   = p.restarts ? '<span class="port">↻' + p.restarts + '</span>' : '';
-    return `<span class="pill ${p.state}"${title}><span class="dot"></span>${escapeHtml(p.name)}${port}${rst}</span>`;
+    // Colour comes from the port, not the state: green when the health check
+    // can connect to it, red when it cannot.
+    let cls = p.listening ? 'up' : 'down';
+    if (p.state === 'STARTING') cls = 'pending';
+
+    const hint  = p.last_error ? p.last_error
+                : (p.listening ? `port ${p.listen} accepting — click to restart`
+                               : `port ${p.listen} not accepting — click to restart`);
+    const port  = p.listen ? `<span class="port">:${p.listen}</span>` : '';
+    const rst   = p.restarts ? `<span class="port">↻${p.restarts}</span>` : '';
+    const dis   = (lastData && lastData.state === 'RUNNING') ? '' : ' disabled';
+    return `<button class="pill ${cls}" id="proxy-${p.name}" title="${escapeHtml(hint)}"`
+         + `${dis} onclick="restartProxy('${p.name}')">`
+         + `<span class="dot"></span>${escapeHtml(p.name)}${port}${rst}</button>`;
   }).join(' ');
+}
+
+async function restartProxy(name) {
+  const btn = document.getElementById('proxy-' + name);
+  if (btn) { btn.disabled = true; btn.classList.add('loading'); }
+  try {
+    const res  = await fetch(`/proxies/${encodeURIComponent(name)}/restart`, { method: 'POST' });
+    const data = await res.json();
+    if (res.ok) {
+      toast(`${name} restarted`, 'ok');
+    } else {
+      toast(`${name}: ${data.detail || res.status}`, 'err');
+    }
+  } catch (e) {
+    toast(`${name} restart failed: ${e.message}`, 'err');
+  } finally {
+    if (btn) btn.classList.remove('loading');
+    await poll();
+  }
 }
 
 const ACTION_ORDER = ['reset', 'start', 'stop', 'restart', 'health'];
@@ -772,10 +891,17 @@ async function doAction(action) {
       body,
     });
     const data = await res.json();
-    toast(
-      action + (data.ok ? ' ✓' : ' ✗ rc=' + data.returncode),
-      data.ok ? 'ok' : 'err'
-    );
+    if (res.status === 429) {
+      const d = (data && typeof data.detail === 'object') ? data.detail : {};
+      toast(`gateway cooldown — next dial in ${d.retry_after || '?'}s`, 'err', 9000);
+    } else if ((data.returncode === 75 || data.returncode === 76) && data.output) {
+      toast(data.output, 'err', 9000);
+    } else {
+      toast(
+        action + (data.ok ? ' ✓' : ' ✗ rc=' + data.returncode),
+        data.ok ? 'ok' : 'err'
+      );
+    }
     // Single-use codes: never leave one sitting in the field.
     if (action !== 'stop') argEl.value = '';
     openAccordions.add(action === 'restart' ? 'start' : action);
@@ -816,13 +942,13 @@ function escapeHtml(s) {
   return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
 }
 
-function toast(msg, cls = '') {
+function toast(msg, cls = '', ms = 3000) {
   const wrap = document.getElementById('toastWrap');
   const el   = document.createElement('div');
   el.className = 'toast ' + cls;
   el.textContent = msg;
   wrap.appendChild(el);
-  setTimeout(() => el.remove(), 3000);
+  setTimeout(() => el.remove(), ms);
 }
 </script>
 </body>

@@ -41,7 +41,9 @@ case "$VPN_TYPE" in
     : "${CHECKPOINT_VPN_SERVER:?CHECKPOINT_VPN_SERVER required}"
     : "${CHECKPOINT_VPN_USER:?CHECKPOINT_VPN_USER required}"
     VPN_IFACE="${CHECKPOINT_VPN_IFACE:-snx-tun}"
-    VPN_HEALTH_IP="${CHECKPOINT_VPN_HEALTH_IP:-10.226.0.5}"
+    # No default: the health target is site-specific. The probe selection
+    # below fails fast with a clear error if the chosen mode needs it.
+    VPN_HEALTH_IP="${CHECKPOINT_VPN_HEALTH_IP:-}"
     VPN_HEALTH_PORT="${CHECKPOINT_VPN_HEALTH_PORT:-}"
     VPN_DNS_PROBE="${CHECKPOINT_VPN_DNS_PROBE:-}"
     VPN_HEALTH_DNS="${CHECKPOINT_VPN_HEALTH_DNS:-}"
@@ -67,7 +69,7 @@ case "$VPN_TYPE" in
     # that expect it in the file. base64 there is encoding, not encryption.
     _PASS_B64=""
     if [ "${CHECKPOINT_VPN_PASSWORD_IN_CONFIG:-false}" = "true" ] && [ -n "${CHECKPOINT_VPN_PASSWORD:-}" ]; then
-        _PASS_B64=$(printf '%s' "$CHECKPOINT_VPN_PASSWORD" | base64)
+        _PASS_B64=$(printf '%s' "$CHECKPOINT_VPN_PASSWORD" | base64 -w0)
     fi
     umask 077
     cat > /root/.config/snx-rs/snx-rs.conf <<CONF
@@ -93,12 +95,17 @@ CONF
     # UI when a connect fails.
     : > /run/snx-daemon.log && chmod 600 /run/snx-daemon.log
     echo "snx-rs log-level=${CHECKPOINT_VPN_LOG_LEVEL:-${_DEFAULT_LOG_LEVEL}} -> /run/snx-daemon.log"
-    # No `tee`: the pipeline leaves a child holding descriptors, which later
-    # shows up as a defunct process and keeps pipes open for anything that
-    # waits on EOF. Append directly instead.
-    setsid sh -c 'exec snx-rs --mode command \
-        --config-file /root/.config/snx-rs/snx-rs.conf >> /run/snx-daemon.log 2>&1' \
-        </dev/null >/dev/null 2>&1 &
+    # Lifecycle lives in snx-daemon.sh so the reset/stop ladders can kill and
+    # relaunch a stuck daemon locally — the same thing a container restart did
+    # by hand, with zero gateway contact and without wiping anything else.
+    /opt/vpn/snx-daemon.sh start
+
+    # Gateway contact budget. Persisted under /var/lib/procwatch: the operator
+    # recovery for a stuck daemon is `docker compose restart`, and that must
+    # NOT also wipe the cooldown protecting the source IP from a deeper block.
+    # Set GATEWAY_STATE_FILE='' to disable the governor entirely.
+    mkdir -p /var/lib/procwatch
+    export GATEWAY_STATE_FILE="${GATEWAY_STATE_FILE-/var/lib/procwatch/state.json}"
     ;;
 
   forticlient)
@@ -134,27 +141,47 @@ esac
 #                      that a port is open)
 #   *_VPN_HEALTH_PORT  TCP connect to *_VPN_HEALTH_IP:port
 #   otherwise          ICMP ping
+case "$VPN_TYPE" in
+  checkpoint)  _HEALTH_IP_VAR=CHECKPOINT_VPN_HEALTH_IP ;;
+  forticlient) _HEALTH_IP_VAR=FORTI_VPN_HEALTH_IP ;;
+esac
 if [ -n "$VPN_HEALTH_CMD_OVERRIDE" ]; then
     VPN_HEALTH_CMD="$VPN_HEALTH_CMD_OVERRIDE"
     echo "health probe: custom command"
 elif [ -n "$VPN_HEALTH_DNS" ]; then
-    VPN_HEALTH_CMD="nslookup -timeout=3 -retry=1 ${VPN_HEALTH_DNS} ${VPN_HEALTH_IP}"
-    echo "health probe: DNS ${VPN_HEALTH_DNS} @ ${VPN_HEALTH_IP}"
+    : "${VPN_HEALTH_IP:?${_HEALTH_IP_VAR} required — DNS mode resolves ${VPN_HEALTH_DNS} against this resolver IP}"
+    # dns-probe.sh: up to 3 rounds until first OK — a single dropped UDP
+    # query on a just-established tunnel must not black out the proxies.
+    VPN_HEALTH_CMD="/opt/vpn/dns-probe.sh ${VPN_HEALTH_DNS} ${VPN_HEALTH_IP}"
+    echo "health probe: DNS ${VPN_HEALTH_DNS} @ ${VPN_HEALTH_IP} (3 rounds)"
 elif [ -n "$VPN_HEALTH_PORT" ]; then
+    : "${VPN_HEALTH_IP:?${_HEALTH_IP_VAR} required — TCP mode connects to this IP:port}"
     VPN_HEALTH_CMD="timeout 4 bash -c 'echo > /dev/tcp/${VPN_HEALTH_IP}/${VPN_HEALTH_PORT}'"
     echo "health probe: TCP ${VPN_HEALTH_IP}:${VPN_HEALTH_PORT}"
 else
+    : "${VPN_HEALTH_IP:?${_HEALTH_IP_VAR} required — set it, or use *_VPN_HEALTH_DNS / *_VPN_HEALTH_PORT / *_VPN_HEALTH_CMD}"
     VPN_HEALTH_CMD="ping -c 1 -W 2 ${VPN_HEALTH_IP}"
     echo "health probe: ICMP ${VPN_HEALTH_IP} — set *_VPN_HEALTH_DNS if ICMP is filtered"
 fi
 
 # ProcWatch: iface, health target, and the DNS readiness probe. With no probe
 # host configured, drop that probe rather than blocking the link on it.
-sed -e "s|__VPN_HEALTH_CMD__|${VPN_HEALTH_CMD}|g" \
-    -e "s/__ARG_REQUIRED__/${ARG_REQUIRED}/g" \
+sed -e "s/__ARG_REQUIRED__/${ARG_REQUIRED}/g" \
     -e "s/__VPN_HEALTH_IP__/${VPN_HEALTH_IP}/g" \
     -e "s/__VPN_IFACE__/${VPN_IFACE}/g" \
     "$PROCWATCH_TEMPLATE" > /run/procwatch.yaml
+# The health command is operator-supplied and lands inside a double-quoted YAML
+# scalar (twice). Escape \ and " for YAML, then splice it literally — sed/awk
+# replacement metacharacters (| & \) must not corrupt the command.
+VPN_HEALTH_CMD="$VPN_HEALTH_CMD" python3 -c '
+import os, sys
+cmd = os.environ["VPN_HEALTH_CMD"].replace("\\", "\\\\").replace("\"", "\\\"")
+path = sys.argv[1]
+with open(path) as f:
+    text = f.read()
+with open(path, "w") as f:
+    f.write(text.replace("__VPN_HEALTH_CMD__", cmd))
+' /run/procwatch.yaml
 if [ -n "$VPN_DNS_PROBE" ]; then
     sed -i "s/__VPN_DNS_PROBE__/${VPN_DNS_PROBE}/g" /run/procwatch.yaml
 else
@@ -234,6 +261,7 @@ echo "dns: upstream ${UPSTREAM_DNS:-8.8.8.8}, VPN zones -> ${VPN_DNS_SERVERS:-<u
 # Keep it supervised: once /etc/resolv.conf points at 127.0.0.1, a dead dnsmasq
 # means no DNS at all in this container.
 (
+    set +e
     while true; do
         dnsmasq --conf-file=/run/dnsmasq.conf --keep-in-foreground
         echo "WARNING: dnsmasq exited — restarting in 2s" >&2

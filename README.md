@@ -54,9 +54,20 @@ Consequences for how this image behaves:
 
 - **Nothing retries automatically.** `auto_restart` is off in both templates. A
   dropped tunnel tears down locally and waits for a human.
+- **Dial attempts are paced as enforced state.** ProcWatch's gateway budget
+  keeps at least `GATEWAY_MIN_DIAL_INTERVAL` (default 15s — the observed 4
+  dials/min ceiling) between dials and escalates a cooldown after failed ones.
+  The state is persisted to a bind-mounted volume, so the `docker compose
+  restart` used to clear a stuck daemon cannot wipe a running cooldown.
+  `POST /start` inside the cooldown is refused with HTTP 429 and the UI shows
+  a countdown.
+- **A single OTP answers a single challenge.** Resubmitting the same code
+  inside its validity window is refused locally (429-style `rc 76`) before it
+  can become a failed authentication against the account.
 - **Nothing probes the gateway.** No pre-flight reachability check runs before
   a dial; the only gateway contact is the single connection you asked for.
-  `/opt/vpn/gateway-check.sh` exists for manual use and is never called.
+  `/opt/vpn/gateway-check.sh` and `/opt/vpn/gateway-measure.sh` exist for
+  manual use and are never called automatically.
 - **Health checks target the internal network** (`*_VPN_HEALTH_IP`), not the
   gateway, so a healthy tunnel is verified without touching the front door.
 
@@ -126,6 +137,42 @@ one OTP and eliminates the entire client side.
 If you enable `auto_restart` for a gateway you know tolerates it, keep
 `max_auto_restarts` small and the backoff long. An uncapped reconnect loop is
 the single fastest way to get an IP blocked.
+
+### Stuck daemons and the session-clear ladder
+
+A failed dial can leave the snx-rs daemon wedged: `snxctl` then answers
+"Cannot read reply from the service", and a daemon stuck inside a connect
+retry keeps contacting the gateway minutes after every client script gave
+up. Restarting the container clears it, but at full cost: runtime state,
+the cooldown, everything. The image has a narrower tool now — every session
+teardown (reset before a dial, stop, degrade) runs one ladder:
+
+1. best-effort `snxctl disconnect` (10s) — releases the gateway session
+   properly when the daemon is responsive;
+2. no reply ⇒ `/opt/vpn/snx-daemon.sh restart` — kills and relaunches the
+   daemon locally. Zero gateway contact, and it cuts off the background
+   retry flood.
+
+The gateway budget treats an IPC failure as what it is — a LOCAL problem.
+No rate-limit cooldown is charged for it; instead `daemon_suspect` is set,
+surfaced in `/status` and the UI, so the next Start is understood to include
+a daemon bounce. The dial scripts also fail in classes — `ERROR: [ipc]`,
+`[auth]`, `[noanswer]`, `[client]` — and the class decides the cooldown: auth gets a
+flat penalty (account lockout risk), gateway silence gets exponential
+backoff (looks like a block), IPC gets none.
+
+**Observed gateway etiquette (operator, 2026-11):** after a wedge, the
+FIRST dial commonly authenticates fully and then stalls at ~90 % of
+finalisation — snx-rs stops answering (`ERROR: [ipc]`), while the session
+appears to be provisioning asynchronously on the gateway (or the previous
+half-session has not been released yet). ONE retry with a fresh code then
+succeeds. `GATEWAY_IPC_COOLDOWN` (flat 30 s) is tuned for exactly this: it
+is the gap the gateway needs, not a punishment. Do not read the first `[ipc]`
+failure as corruption — wait for the countdown, dial once more, stop there.
+
+Measure what the gateway actually sees per verb — before changing any
+budget number — with `/opt/vpn/gateway-measure.sh` (manual, host side):
+`start`, `mark` around operations you perform by hand, `report`.
 
 ## Tunnel-gated proxies
 
@@ -268,7 +315,7 @@ docker run \
 | `CHECKPOINT_VPN_LOGIN_TYPE` | `vpn_Indeed` | snx-rs login type |
 | `CHECKPOINT_VPN_TUNNEL_TYPE` | `ssl` | Tunnel type |
 | `CHECKPOINT_VPN_IGNORE_CERT` | `true` | Ignore server cert |
-| `CHECKPOINT_VPN_HEALTH_IP` | `10.226.0.5` | IP to ping for health check |
+| `CHECKPOINT_VPN_HEALTH_IP` | — | Health probe target inside the tunnel (required, no default; e.g. the corporate resolver's IP) |
 | `CHECKPOINT_VPN_IFACE` | `snx-tun` | VPN tunnel interface |
 | `CHECKPOINT_VPN_DNS_PROBE` | — | Internal hostname that must resolve before proxies start |
 | `CHECKPOINT_VPN_TOTP_SECRET` | — | Indeed TOTP seed. Set it and ProcWatch generates the OTP itself, which is what makes unattended re-dial possible |
@@ -345,10 +392,10 @@ proc:
     ready_probes:
       - "ip -o link show snx-tun"
       - "ip route show dev snx-tun | grep -q ."
-      - "ping -c 1 -W 2 10.226.0.5"
+      - "ping -c 1 -W 2 10.0.0.53"
       - "getent hosts intranet.corp.example.com"
   health:
-    command: "ping -c 1 -W 2 10.226.0.5"
+    command: "ping -c 1 -W 2 10.0.0.53"
     interval: 30
     consecutive_failures: 3
     session_ttl: 0
@@ -415,6 +462,10 @@ unauthenticated — keep 8080 off untrusted networks.
 If `/config/proxy.pac` exists, ProcWatch serves it at `http://localhost:8080/proxy.pac`
 with the correct `application/x-ns-proxy-autoconfig` content type.
 Returns 404 if the file is absent.
+
+The bundled `config/proxy.pac` is a neutral catch-all (everything except loopback
+goes through the SOCKS5 proxy). If you need direct-access corporate zones, mount
+your own PAC file — keep the real one private.
 
 ```bash
 # mount your PAC file

@@ -12,19 +12,30 @@ an undrained pipe.
 
 Exits 0 if every check passes, 1 otherwise.
 """
+
 from __future__ import annotations
 
 import asyncio
 import os
+import shutil
+import signal
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "procwatch"))
 
-from config import AppConfig                      # noqa: E402
-from manager import ProcManager, ProxyState, State, redact   # noqa: E402
+from config import AppConfig, ProxyConfig, load_config  # noqa: E402
+from manager import (  # noqa: E402
+    ProcManager,
+    ProxyRunner,
+    ProxyState,
+    State,
+    _run_command,
+    redact,
+)
 
 PROXY_PORT = int(os.environ.get("SMOKE_PROXY_PORT", "18099"))
 
@@ -45,7 +56,8 @@ def section(title: str):
 async def port_open(port: int = PROXY_PORT) -> bool:
     try:
         _, writer = await asyncio.wait_for(
-            asyncio.open_connection("127.0.0.1", port), timeout=1)
+            asyncio.open_connection("127.0.0.1", port), timeout=1
+        )
         writer.close()
         return True
     except Exception:
@@ -58,20 +70,35 @@ def base_config(link_flag: str, health_cmd: str = "true", **health) -> AppConfig
         "proc": {
             "name": "stub-vpn",
             "reset": {"command": "echo '[reset] link clean'", "timeout": 5},
-            "start": {"command": "echo dialing; echo ready", "timeout": 5,
-                      "ready_match": "ready", "failure_match": "ERROR:"},
+            "start": {
+                "command": "echo dialing; echo ready",
+                "timeout": 5,
+                "ready_match": "ready",
+                "failure_match": "ERROR:",
+            },
             "stop": {"command": "echo stopped", "timeout": 5},
-            "link": {"iface": "stub0", "timeout": 6, "probe_interval": 0.5,
-                     "ready_probes": [f"test -f {link_flag}"]},
-            "health": {"command": health_cmd, "interval": 1,
-                       "consecutive_failures": 2, "on_degraded": "reset", **health},
+            "link": {
+                "iface": "stub0",
+                "timeout": 6,
+                "probe_interval": 0.5,
+                "ready_probes": [f"test -f {link_flag}"],
+            },
+            "health": {
+                "command": health_cmd,
+                "interval": 1,
+                "consecutive_failures": 2,
+                "on_degraded": "reset",
+                **health,
+            },
         },
-        "proxies": [{
-            "name": "stub-proxy",
-            "command": f"{sys.executable} -m http.server {PROXY_PORT} --bind 127.0.0.1",
-            "listen": PROXY_PORT,
-            "ready_timeout": 8,
-        }],
+        "proxies": [
+            {
+                "name": "stub-proxy",
+                "command": f"{sys.executable} -m http.server {PROXY_PORT} --bind 127.0.0.1",
+                "listen": PROXY_PORT,
+                "ready_timeout": 8,
+            }
+        ],
     }
     return AppConfig(**cfg)
 
@@ -87,6 +114,7 @@ async def wait_for(predicate, timeout: float = 15.0, interval: float = 0.25) -> 
 
 # ── tests ────────────────────────────────────────────────────────────────────
 
+
 async def test_happy_path(flag: str):
     section("reset → start → link → proxies up")
     m = ProcManager(base_config(flag))
@@ -95,8 +123,10 @@ async def test_happy_path(flag: str):
     check(f"state RUNNING (got {st.state.value})", st.state == State.RUNNING)
     check("reset ran before start", "reset" in st.action_logs)
     check("link probe recorded as passed", st.link_probes and st.link_probes[0]["ok"])
-    check(f"proxy RUNNING (got {st.proxies[0]['state']})",
-          st.proxies[0]["state"] == ProxyState.RUNNING)
+    check(
+        f"proxy RUNNING (got {st.proxies[0]['state']})",
+        st.proxies[0]["state"] == ProxyState.RUNNING,
+    )
     check("proxy port is actually listening", await port_open())
     check("/health readiness would pass", await m.proxies_healthy())
 
@@ -136,6 +166,78 @@ async def test_link_gate(flag: str):
     Path(flag).write_text("ok")
 
 
+async def test_link_probe_tristate(flag: str):
+    """BUG-25: the gate breaks on the first failing probe; probes never
+    reached must read ok=None in /status, distinct from False (ran, failed)."""
+    section("link gate: not-run probes are distinct from failed ones")
+    missing = tempfile.mktemp()  # never created — the first probe always fails
+    cfg = base_config(flag)
+    cfg.proc.link.ready_probes = [f"test -f {missing}", f"test -f {flag}"]
+    cfg.proc.link.timeout = 2
+    m = ProcManager(cfg)
+    await m.start()
+    st = m.status()
+    probes = st.link_probes
+    check(f"state FAILED (got {st.state.value})", st.state == State.FAILED)
+    check(
+        f"first probe ran and failed (ok={probes[0]['ok']!r})",
+        probes[0]["ok"] is False,
+    )
+    check(
+        f"second probe never ran (ok={probes[1]['ok']!r})",
+        probes[1]["ok"] is None and probes[1]["output"] is None,
+    )
+    # happy-path guard: every probe runs and passes → every ok is True
+    cfg.proc.link.ready_probes = [f"test -f {flag}"]
+    m2 = ProcManager(cfg)
+    await m2.start()
+    st2 = m2.status()
+    check(
+        "all-pass gate: every probe ok is True",
+        st2.state == State.RUNNING
+        and st2.link_probes
+        and all(e["ok"] is True for e in st2.link_probes),
+    )
+    await m2.stop()
+
+
+async def test_link_probe_timeout(flag: str):
+    """BUG-03: the gate must cap each probe at link.probe_timeout, never a
+    hardcoded 10s: a 1.5s probe with probe_timeout=1 must be killed and fail
+    the gate; within the cap it must pass. Pre-fix the field is unknown to
+    the schema and ignored, so the first check FAILs."""
+    section("link gate honors link.probe_timeout")
+
+    def cfg_with(probe_timeout: int, probe_secs: str) -> AppConfig:
+        d = base_config(flag).model_dump()
+        d["proc"]["link"].update(
+            {
+                "ready_probes": [f"sleep {probe_secs}; test -f {flag}"],
+                "timeout": 3,
+                "probe_interval": 0.5,
+                "probe_timeout": probe_timeout,
+            }
+        )
+        return AppConfig(**d)
+
+    m = ProcManager(cfg_with(1, "1.5"))
+    await m.start()
+    st = m.status()
+    check(
+        f"probe_timeout=1 kills a 1.5s probe (got {st.state.value})",
+        st.state == State.FAILED,
+    )
+    await m.stop()
+    m2 = ProcManager(cfg_with(5, "1"))
+    await m2.start()
+    st2 = m2.status()
+    check(
+        f"probe within probe_timeout passes the gate (got {st2.state.value})",
+        st2.state == State.RUNNING,
+    )
+    await m2.stop()
+
+
 async def test_totp(flag: str):
     section("TOTP: the OTP is derived from a seed")
     os.environ["SMOKE_TOTP"] = "JBSWY3DPEHPK3PXP"
@@ -144,8 +246,9 @@ async def test_totp(flag: str):
     cfg.proc.start.totp_secret_env = "SMOKE_TOTP"
     m = ProcManager(cfg)
     code = m._resolve_arg(None)
-    check(f"generated a 6-digit code ({code})",
-          code and len(code) == 6 and code.isdigit())
+    check(
+        f"generated a 6-digit code ({code})", code and len(code) == 6 and code.isdigit()
+    )
     check("unattended re-dial possible with a seed", m._can_auto_start())
     del os.environ["SMOKE_TOTP"]
     check("and impossible without one", not m._can_auto_start())
@@ -154,25 +257,37 @@ async def test_totp(flag: str):
 async def test_pipe_drain():
     section("long-running client writing >64K past ready_match is not blocked")
     marker = tempfile.mktemp()
-    script = ("echo 'Tunnel is up'; "
-              "for i in $(seq 1 4000); do echo 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; done; "
-              f"touch {marker}; sleep 30")
-    m = ProcManager(AppConfig(**{
-        "proc": {
-            "name": "drain-test",
-            "start": {"command": script, "timeout": -1, "ready_match": "Tunnel is up"},
-            "stop": {"command": "true", "timeout": 5},
-            "health": {"command": "true", "interval": 30},
-            "link": {"ready_probes": []},
-        },
-        "proxies": [],
-    }))
+    script = (
+        "echo 'Tunnel is up'; "
+        "for i in $(seq 1 4000); do echo 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; done; "
+        f"touch {marker}; sleep 30"
+    )
+    m = ProcManager(
+        AppConfig(
+            **{
+                "proc": {
+                    "name": "drain-test",
+                    "start": {
+                        "command": script,
+                        "timeout": -1,
+                        "ready_match": "Tunnel is up",
+                    },
+                    "stop": {"command": "true", "timeout": 5},
+                    "health": {"command": "true", "interval": 30},
+                    "link": {"ready_probes": []},
+                },
+                "proxies": [],
+            }
+        )
+    )
     await m.start()
     check("state RUNNING", m.status().state == State.RUNNING)
     wrote = await wait_for(lambda: os.path.exists(marker))
     check("client wrote 160K+ without blocking on a full pipe", wrote)
-    check(f"tail captured and capped ({len(m.output_tail())} lines)",
-          len(m.output_tail()) == 500)
+    check(
+        f"tail captured and capped ({len(m.output_tail())} lines)",
+        len(m.output_tail()) == 500,
+    )
     await m.stop()
     if os.path.exists(marker):
         os.remove(marker)
@@ -181,20 +296,33 @@ async def test_pipe_drain():
 async def test_auto_restart():
     section("auto-restart: unattended re-dial when no arg is needed")
     marker = tempfile.mktemp()
-    m = ProcManager(AppConfig(**{
-        "proc": {
-            "name": "auto-test",
-            "reset": {"command": "echo reset", "timeout": 5},
-            "start": {"command": "echo ready", "timeout": 5, "ready_match": "ready"},
-            "stop": {"command": "true", "timeout": 5},
-            "health": {"command": f"test -f {marker}", "interval": 1,
-                       "consecutive_failures": 1, "on_degraded": "reset",
-                       "auto_restart": True, "auto_restart_backoff": 1,
-                       "max_auto_restarts": 2},
-            "link": {"ready_probes": []},
-        },
-        "proxies": [],
-    }))
+    m = ProcManager(
+        AppConfig(
+            **{
+                "proc": {
+                    "name": "auto-test",
+                    "reset": {"command": "echo reset", "timeout": 5},
+                    "start": {
+                        "command": "echo ready",
+                        "timeout": 5,
+                        "ready_match": "ready",
+                    },
+                    "stop": {"command": "true", "timeout": 5},
+                    "health": {
+                        "command": f"test -f {marker}",
+                        "interval": 1,
+                        "consecutive_failures": 1,
+                        "on_degraded": "reset",
+                        "auto_restart": True,
+                        "auto_restart_backoff": 1,
+                        "max_auto_restarts": 2,
+                    },
+                    "link": {"ready_probes": []},
+                },
+                "proxies": [],
+            }
+        )
+    )
     await m.start()
     check("came up RUNNING", m.status().state == State.RUNNING)
     saw_degraded = False
@@ -207,15 +335,55 @@ async def test_auto_restart():
 
     await wait_for(scheduled, timeout=10)
     check("went DEGRADED on health failure", saw_degraded)
-    check(f"scheduled an auto re-dial (n={m.status().auto_restarts})",
-          m.status().auto_restarts >= 1)
+    check(
+        f"scheduled an auto re-dial (n={m.status().auto_restarts})",
+        m.status().auto_restarts >= 1,
+    )
     Path(marker).write_text("ok")
-    check("recovered to RUNNING unattended",
-          await wait_for(lambda: m.status().state == State.RUNNING, timeout=10))
+    check(
+        "recovered to RUNNING unattended",
+        await wait_for(lambda: m.status().state == State.RUNNING, timeout=10),
+    )
     await m.stop()
     check("auto-restart counter cleared after recovery", m.status().auto_restarts == 0)
     if os.path.exists(marker):
         os.remove(marker)
+
+
+def test_config_errors():
+    """BUG-23: a missing, malformed, empty or schema-invalid config must
+    exit with one readable fatal message naming the path — never a raw
+    traceback from an unhandled OSError/YAMLError/ValidationError/TypeError."""
+    section("load_config: readable fatal message, not a traceback")
+    tmpdir = tempfile.mkdtemp(prefix="smoke-bug23.")
+
+    def expect_fatal(label: str, name: str, text: str | None) -> None:
+        path = os.path.join(tmpdir, name)
+        if text is not None:
+            Path(path).write_text(text)
+        try:
+            load_config(path)
+        except SystemExit as e:
+            check(f"{label}: SystemExit naming the path", path in str(e))
+        except Exception as e:
+            check(f"{label}: SystemExit, not a raw {type(e).__name__}", False)
+        else:
+            check(f"{label}: SystemExit, not a silent success", False)
+
+    expect_fatal("missing file", "nope.yaml", None)
+    expect_fatal("malformed YAML", "bad.yaml", "proc: [unclosed\n  broken\n")
+    expect_fatal("empty YAML", "empty.yaml", "")
+    expect_fatal("schema-invalid YAML (no start)", "short.yaml", "proc:\n  name: x\n")
+    good = os.path.join(tmpdir, "good.yaml")
+    Path(good).write_text(
+        "proc:\n  name: t\n"
+        "  start: {command: 'true'}\n"
+        "  stop: {command: 'true'}\n"
+        "  health: {command: 'true'}\n"
+    )
+    cfg = load_config(good)
+    check("valid config still loads", cfg.proc.start.command == "true")
+    shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 async def test_redaction():
@@ -225,10 +393,270 @@ async def test_redaction():
     del os.environ["FORTI_VPN_PASSWORD"]
 
 
+async def test_gateway_budget(flag: str):
+    """The corporate gateway counts dial attempts; the governor must refuse
+    a second dial inside the cooldown, and that refusal must survive a
+    process restart (the operator's recovery IS a container restart)."""
+    section("gateway budget: cooldown blocks dials, state survives restarts")
+    tmpdir = tempfile.mkdtemp(prefix="smoke-gw.")
+    state = os.path.join(tmpdir, "state.json")
+    os.environ["GATEWAY_STATE_FILE"] = state
+    os.environ["GATEWAY_MIN_DIAL_INTERVAL"] = "0"
+    os.environ["GATEWAY_COOLDOWN_BASE"] = "600"
+    os.environ["GATEWAY_IPC_COOLDOWN"] = "0"  # ipc pacing tested in unit tests
+    try:
+        cfg = base_config(flag)
+        cfg.proc.start.command = (
+            "echo dialing; echo 'ERROR: [noanswer] gateway silent'; exit 1"
+        )
+        m = ProcManager(cfg)
+        check("governor enabled from env", m.gateway is not None)
+        r1 = await m.start()
+        check(f"noanswer dial fails (rc={r1.returncode})", r1.returncode == 1)
+        check("failure classified as noanswer", m.gateway.last_class == "noanswer")
+        r2 = await m.start()
+        check(
+            f"second dial refused inside cooldown (rc={r2.returncode})",
+            r2.returncode == 75,
+        )
+        check("refusal message names the cooldown", "gateway cooldown" in r2.combined)
+        check("a refusal does not churn state", m.status().state == State.FAILED)
+
+        m2 = ProcManager(cfg)  # simulates a container restart
+        check(
+            "cooldown survives the new process via the state file",
+            m2.gateway_blocked() > 0,
+        )
+
+        # ipc = stuck daemon: recovered LOCALLY, so no gateway cooldown.
+        cfg2 = base_config(flag)
+        cfg2.proc.start.command = (
+            "echo dialing; echo 'ERROR: [ipc] daemon stuck'; exit 1"
+        )
+        m3 = ProcManager(cfg2)
+        m3.gateway.cooldown_until = 0.0  # out of the noanswer window
+        r3 = await m3.start()
+        check(f"ipc dial fails (rc={r3.returncode})", r3.returncode == 1)
+        check("ipc imposes no gateway cooldown", m3.gateway.cooldown_until == 0)
+        check("ipc marks the daemon suspect", m3.gateway.daemon_suspect)
+
+        # OTP reuse: one code may answer exactly one challenge.
+        r4 = await m3.start(arg="123456")
+        check(
+            f"ipc does not block the next dial (rc={r4.returncode})", r4.returncode == 1
+        )
+        r5 = await m3.start(arg="123456")
+        check(
+            f"same OTP inside the reuse window is refused (rc={r5.returncode})",
+            r5.returncode == 76,
+        )
+        check(
+            "the OTP itself is never written to the state file",
+            "123456" not in Path(state).read_text(),
+        )
+    finally:
+        for k in (
+            "GATEWAY_STATE_FILE",
+            "GATEWAY_MIN_DIAL_INTERVAL",
+            "GATEWAY_COOLDOWN_BASE",
+            "GATEWAY_IPC_COOLDOWN",
+        ):
+            os.environ.pop(k, None)
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+async def test_dns_prelink():
+    """v0.9.1 regression: the on_healthy hook must run BEFORE the link gate.
+    The CheckPoint gate once included a probe that only passes after the
+    hook's wiring — a healthy tunnel was torn down because the probe could
+    never pass. Synthetic version: a link probe on a file only the hook
+    creates, so the ordering is proven, not assumed."""
+    section("on_healthy wiring runs before the link gate")
+    dir_ = tempfile.mkdtemp(prefix="smoke-dns.")
+    wired = os.path.join(dir_, "wired")
+    ready = os.path.join(dir_, "ready")
+    Path(ready).write_text("ok")
+    try:
+        cfg = base_config(ready)
+        cfg.proc.link.ready_probes = [f"test -f {wired}", f"test -f {ready}"]
+        cfg.proc.health.on_healthy = f"touch {wired}"
+        m = ProcManager(cfg)
+        await m.start()
+        st = m.status()
+        check("gate saw the wired state (RUNNING)", st.state == State.RUNNING)
+        check(
+            "probe on hook-produced file passed",
+            st.link_probes and st.link_probes[0]["ok"],
+        )
+        await m.stop()
+    finally:
+        shutil.rmtree(dir_, ignore_errors=True)
+
+
+async def test_proxy_double_start():
+    """v0.9.4 field finding: a start landing on a running runner (pill
+    restart racing health recovery) re-spawned and ORPHANED generation A —
+    its port kept serving for an hour under a STOPPED label. A second start
+    must be a no-op, and stop must end the listener."""
+    section("proxy start over a running daemon is a no-op, stop really stops")
+    cfgp = ProxyConfig(
+        name="stub-double",
+        command=f"{sys.executable} -c 'import time; time.sleep(120)'",
+        listen=None,
+        ready_timeout=2,
+    )
+    r = ProxyRunner(cfgp)
+    ok1 = await r.start()
+    pid1 = r._proc.pid if r._proc else None
+    ok2 = await r.start()
+    pid2 = r._proc.pid if r._proc else None
+    check("first start ok", ok1)
+    check("second start does not re-spawn (same pid)", ok2 and pid1 == pid2)
+    await r.stop()
+    check(
+        "stop leaves it not-RUNNING", r.state in (ProxyState.STOPPED, ProxyState.FAILED)
+    )
+    check("daemon group is actually gone", not r._group_alive())
+
+
+async def test_degrade_stop_uptime(flag: str):
+    """BUG-08: on_degraded stop tears the tunnel down — a DEGRADED tunnel
+    that was stopped must not keep showing a green uptime."""
+    section("on_degraded stop clears uptime in DEGRADED")
+    m = ProcManager(
+        base_config(
+            flag, health_cmd="false", on_degraded="stop", consecutive_failures=1
+        )
+    )
+    await m.start()
+    check("came up RUNNING with uptime", m.status().uptime is not None)
+    await wait_for(lambda: m.status().state == State.DEGRADED)
+    st = m.status()
+    check(f"state DEGRADED (got {st.state.value})", st.state == State.DEGRADED)
+    check("stop command ran on degrade", "stop" in st.action_logs)
+    check(f"uptime cleared after teardown (got {st.uptime})", st.uptime is None)
+    await m.stop()
+
+
+async def test_link_failure_log():
+    """BUG-09: the dial succeeded (rc 0) but the link gate failed — the
+    start action log must carry the failure, not the dial's rc 0."""
+    section("link-gate failure is logged under the start action")
+    missing = tempfile.mktemp()  # never created — the probe can never pass
+    m = ProcManager(base_config(missing))
+    m.cfg.link.timeout = 2
+    await m.start()
+    st = m.status()
+    check(f"state FAILED (got {st.state.value})", st.state == State.FAILED)
+    logged = st.action_logs["start"]["result"]
+    rc = logged["returncode"]
+    check(f"start log rc matches FAILED (got {rc})", rc != 0)
+    check("dial transcript preserved", "ready" in logged["combined"])
+    check(
+        "link failure appended to transcript",
+        "[link] probes failed" in logged["combined"],
+    )
+
+
+async def test_session_ttl(flag: str):
+    """BUG-11: TTL expiry schedules stop() as a task. The task must be held
+    strongly so it cannot be GC'd mid-run, and the reference cleared when done."""
+    section("session TTL expiry runs the stop task")
+    m = ProcManager(base_config(flag, session_ttl=1, interval=1))
+    await m.start()
+    check("came up RUNNING", m.status().state == State.RUNNING)
+    stopped = await wait_for(lambda: m.status().state == State.STOPPED, timeout=10)
+    check(f"TTL expiry reached STOPPED (got {m.status().state.value})", stopped)
+    check("stop action logged by the TTL task", "stop" in m.status().action_logs)
+    cleared = await wait_for(lambda: getattr(m, "_ttl_task", False) is None, timeout=5)
+    check("ttl task reference cleared after completion", cleared)
+
+
+def _pid_alive(pid: int) -> bool:
+    """Signal 0: a reaped pid is gone; a zombie still answers until waited on."""
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+async def test_failure_match_no_hang():
+    """BUG-06: a long-running client (timeout -1) that prints failure_match
+    but keeps running must fail fast — the old untimed proc.wait() hung the
+    start forever (Forti profile). The client must be killed and reaped."""
+    section("failure_match on a live client: prompt failure, client killed")
+    tmpdir = tempfile.mkdtemp(prefix="smoke-bug06.")
+    pidfile = os.path.join(tmpdir, "pid")
+    # exec keeps the pid stable and leaves no child to orphan on kill
+    cmd = f"echo $$ > '{pidfile}'; echo 'ERROR: something'; exec sleep 300"
+    t0 = time.monotonic()
+    try:
+        result, proc = await asyncio.wait_for(
+            _run_command(cmd, -1, ready_match="ready", failure_match="ERROR:"),
+            timeout=10,
+        )
+    except asyncio.TimeoutError:
+        check("start returned promptly instead of hanging", False)
+        try:
+            os.kill(int(Path(pidfile).read_text().strip()), signal.SIGKILL)
+        except (OSError, ValueError):
+            pass
+        await asyncio.sleep(0.3)  # let the child watcher reap the stub
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        return
+    elapsed = time.monotonic() - t0
+    check(f"returned in {elapsed:.1f}s (< 8s)", elapsed < 8)
+    check("failure result, no live proc", proc is None and result.returncode != 0)
+    check("failure transcript kept", "ERROR: something" in result.combined)
+    pid = int(Path(pidfile).read_text().strip())
+    check("client killed and reaped", not _pid_alive(pid))
+    shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+async def test_live_buffer_bounded(flag: str):
+    """BUG-07: proxy output (dante logs every connection) must not accumulate
+    in the start live buffer for the whole RUNNING lifetime. The buffer must
+    stay bounded, the per-proxy log must keep the output, and the stream must
+    still terminate."""
+    section("proxy flood does not grow the start live buffer")
+    m = ProcManager(base_config(flag))
+    await m.start()
+    check("came up RUNNING", m.status().state == State.RUNNING)
+    runner = m.proxies.get("stub-proxy")
+    assert runner is not None
+    start_lines = len(m._live_lines)
+    for i in range(3000):
+        runner._emit(f"proxy connection {i}\n")
+    live_len = len(m._live_lines)
+    check(
+        f"live buffer bounded under 3000 proxy lines (got {live_len})",
+        live_len <= 2000 and live_len <= start_lines,
+    )
+    check(
+        f"per-proxy log kept output, bounded (got {len(runner._log)})",
+        0 < len(runner._log) <= 200
+        and any("proxy connection 2999" in ln for ln in runner._log),
+    )
+
+    async def collect() -> list[str]:
+        return [ln async for ln in m.stream_live_output()]
+
+    try:
+        lines = await asyncio.wait_for(collect(), timeout=5)
+        check("live stream terminates when the start action is done", True)
+        check("stream replayed the start-session output", len(lines) >= start_lines)
+    except asyncio.TimeoutError:
+        check("live stream terminates when the start action is done", False)
+    await m.stop()
+
+
 async def main() -> int:
     if await port_open():
-        print(f"ERROR: port {PROXY_PORT} is already in use — set SMOKE_PROXY_PORT",
-              file=sys.stderr)
+        print(
+            f"ERROR: port {PROXY_PORT} is already in use — set SMOKE_PROXY_PORT",
+            file=sys.stderr,
+        )
         return 2
 
     flag = tempfile.mktemp()
@@ -237,17 +665,30 @@ async def main() -> int:
         await test_happy_path(flag)
         await test_degrade(flag)
         await test_link_gate(flag)
+        await test_link_probe_tristate(flag)
+        await test_link_probe_timeout(flag)
         await test_totp(flag)
         await test_pipe_drain()
         await test_auto_restart()
+        test_config_errors()
         await test_redaction()
+        await test_gateway_budget(flag)
+        await test_dns_prelink()
+        await test_proxy_double_start()
+        await test_degrade_stop_uptime(flag)
+        await test_link_failure_log()
+        await test_session_ttl(flag)
+        await test_failure_match_no_hang()
+        await test_live_buffer_bounded(flag)
     finally:
         if os.path.exists(flag):
             os.remove(flag)
 
     failed = _results.count(False)
-    print(f"\n{len(_results) - failed}/{len(_results)} checks passed"
-          f"{'' if not failed else f' — {failed} FAILED'}")
+    print(
+        f"\n{len(_results) - failed}/{len(_results)} checks passed"
+        f"{'' if not failed else f' — {failed} FAILED'}"
+    )
     return 1 if failed else 0
 
 

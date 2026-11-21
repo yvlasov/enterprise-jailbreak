@@ -19,13 +19,22 @@ services:
       VPN_TYPE: checkpoint
       CHECKPOINT_VPN_SERVER: ${CHECKPOINT_VPN_SERVER}
       CHECKPOINT_VPN_USER: ${CHECKPOINT_VPN_USER}
-      CHECKPOINT_VPN_HEALTH_IP: ${CHECKPOINT_VPN_HEALTH_IP:-10.226.0.5}
+      # required — health probe target inside the tunnel (no default)
+      CHECKPOINT_VPN_HEALTH_IP: ${CHECKPOINT_VPN_HEALTH_IP:-}
       CHECKPOINT_VPN_HEALTH_PORT: ${CHECKPOINT_VPN_HEALTH_PORT:-}
       CHECKPOINT_VPN_HEALTH_DNS: ${CHECKPOINT_VPN_HEALTH_DNS:-}
       CHECKPOINT_VPN_HEALTH_CMD: ${CHECKPOINT_VPN_HEALTH_CMD:-}
       CHECKPOINT_VPN_DNS_PROBE: ${CHECKPOINT_VPN_DNS_PROBE:-}
       CHECKPOINT_VPN_DEBUG: ${CHECKPOINT_VPN_DEBUG:-0}
       CHECKPOINT_VPN_LOG_LEVEL: ${CHECKPOINT_VPN_LOG_LEVEL:-}
+      # Gateway contact budget — see .env.example; state survives container
+      # restarts via the ./state bind mount below.
+      GATEWAY_MIN_DIAL_INTERVAL: ${GATEWAY_MIN_DIAL_INTERVAL:-}
+      GATEWAY_COOLDOWN_BASE: ${GATEWAY_COOLDOWN_BASE:-}
+      GATEWAY_COOLDOWN_MAX: ${GATEWAY_COOLDOWN_MAX:-}
+      GATEWAY_OTP_REUSE_WINDOW: ${GATEWAY_OTP_REUSE_WINDOW:-}
+      GATEWAY_IPC_COOLDOWN: ${GATEWAY_IPC_COOLDOWN:-}
+      DNS_PROBE_ROUNDS: ${DNS_PROBE_ROUNDS:-}
       ARG_REQUIRED: ${ARG_REQUIRED:-}
       PROXY_ALLOW_CIDR: ${PROXY_ALLOW_CIDR:-127.0.0.1/32}
       VPN_MSS_VALUE: ${VPN_MSS_VALUE:-}
@@ -36,6 +45,8 @@ services:
       # snx-rs creates snx-tun, a TUN device — NET_ADMIN alone is not enough
       - /dev/net/tun
     restart: unless-stopped
+    volumes:
+      - ./state:/var/lib/procwatch      # gateway cooldown state (gitignored)
     #volumes:
     #   - ./config/dnsmasq.conf:/config/dnsmasq.conf:ro
     #   - ./config/danted.conf:/config/danted.conf:ro

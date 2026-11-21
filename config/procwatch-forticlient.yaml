@@ -22,6 +22,10 @@ proc:
     iface: "__VPN_IFACE__"
     timeout: 60
     probe_interval: 2
+    # Per-probe cap: dns-probe.sh worst case is ~26s and the 10s default
+    # kills it before its TCP fallbacks — the gate then fails a busy but
+    # healthy tunnel (BUG-03).
+    probe_timeout: 30
     ready_probes:
       - "ip -o link show __VPN_IFACE__"
       - "ip route show dev __VPN_IFACE__ | grep -q ."
@@ -34,7 +38,10 @@ proc:
     success_exit_code: 0
     consecutive_failures: 3
     session_ttl: 0
-    on_degraded: reset        # reset | stop | none
+    # Run when health turns OK, before the proxies are (re)started: reloads
+    # dnsmasq so it picks up the tunnel's resolvers.
+    on_healthy: "/opt/vpn/dns-overlay.sh apply"
+    on_degraded: stop        # tear the tunnel down as soon as health fails
     auto_restart: false       # MFA push must be approved on a phone — no unattended re-dial
     auto_restart_backoff: 60
     max_auto_restarts: 0
@@ -42,11 +49,11 @@ proc:
 # Started only while the VPN is RUNNING, stopped the moment it isn't.
 proxies:
   - name: dante
-    command: "danted -f /run/danted.conf"
+    command: "/opt/vpn/proxy-run.sh dante danted -f /run/danted.conf"
     listen: 1080
     ready_timeout: 10
   - name: tinyproxy
-    command: "tinyproxy -d -c /run/tinyproxy.conf"
+    command: "/opt/vpn/proxy-run.sh tinyproxy tinyproxy -d -c /run/tinyproxy.conf"
     listen: 8888
     ready_timeout: 10
 

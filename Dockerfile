@@ -35,8 +35,8 @@ RUN apt-get update && apt-get install -y \
 # snx-rs (CheckPoint VPN)
 # Pinned: the apt repo only ever carries the newest release, so an unpinned
 # build silently changes VPN client version between rebuilds. 6.2.4 accepted
-# credentials against the Alfa gateway and then dropped the tunnel with
-# "unexpected EOF"; 6.1.0 is the version known to work there. Override with
+# credentials against a corporate gateway and then dropped the tunnel with
+# "unexpected EOF"; 6.1.0 is the version known to work. Override with
 # --build-arg SNX_RS_VERSION=x.y.z, or set it empty to track the apt repo.
 ARG SNX_RS_VERSION=6.1.0
 RUN if [ -n "$SNX_RS_VERSION" ]; then \
@@ -73,10 +73,10 @@ RUN curl -fsSL https://download.docker.com/linux/ubuntu/gpg \
 COPY procwatch/requirements.txt /opt/procwatch/requirements.txt
 RUN python3 -m venv /opt/procwatch/.venv \
     && /opt/procwatch/.venv/bin/pip install --no-cache-dir -r /opt/procwatch/requirements.txt
-COPY procwatch/main.py procwatch/manager.py procwatch/config.py /opt/procwatch/
+COPY procwatch/main.py procwatch/manager.py procwatch/config.py procwatch/gateway.py /opt/procwatch/
 COPY procwatch/templates/ /opt/procwatch/templates/
 
-RUN mkdir -p /root/.config/snx-rs /run/tinyproxy /var/log/tinyproxy \
+RUN mkdir -p /root/.config/snx-rs /run/tinyproxy /var/log/tinyproxy /var/lib/procwatch \
     && chown tinyproxy:tinyproxy /run/tinyproxy /var/log/tinyproxy
 
 # VPN control scripts

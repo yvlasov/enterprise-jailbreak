@@ -1,7 +1,7 @@
 from __future__ import annotations
 import os
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from typing import Literal, Optional
 
 
@@ -31,6 +31,7 @@ class LinkConfig(BaseModel):
     iface: Optional[str] = None
     timeout: int = 60                       # seconds to wait for all probes to pass
     probe_interval: float = 2.0
+    probe_timeout: int = 10                 # per-probe cap; set >= probe worst case
     ready_probes: list[str] = Field(default_factory=list)
 
 
@@ -42,6 +43,7 @@ class HealthConfig(BaseModel):
     failure_string: Optional[str] = None   # if present in output → fail
     consecutive_failures: int = 3          # failures before DEGRADED
     session_ttl: int = 0                   # 0 = disabled; seconds until auto-stop
+    on_healthy: Optional[str] = None       # run when health turns OK, before proxies start
     on_degraded: Literal["reset", "stop", "none"] = "reset"
     auto_restart: bool = False             # re-dial unattended (needs no arg, or a TOTP seed)
     auto_restart_backoff: int = 60
@@ -77,7 +79,31 @@ class AppConfig(BaseModel):
 
 
 def load_config(path: Optional[str] = None) -> AppConfig:
+    """BUG-23: any config failure is a readable fatal line naming the path,
+    not an import-time traceback."""
     path = path or os.environ.get("PROCWATCH_CONFIG", "/etc/procwatch/config.yaml")
-    with open(path) as f:
-        raw = yaml.safe_load(f)
-    return AppConfig(**raw)
+    try:
+        with open(path) as f:
+            raw = yaml.safe_load(f)
+    except OSError as e:
+        raise SystemExit(f"ProcWatch: cannot load config {path}: {e}") from None
+    except yaml.YAMLError as e:
+        reason = " ".join(str(e).split())
+        raise SystemExit(
+            f"ProcWatch: cannot load config {path}: malformed YAML ({reason})"
+        ) from None
+    if not isinstance(raw, dict):
+        got = "empty document" if raw is None else f"{type(raw).__name__} document"
+        raise SystemExit(
+            f"ProcWatch: cannot load config {path}: expected a YAML mapping, got {got}"
+        )
+    try:
+        return AppConfig(**raw)
+    except ValidationError as e:
+        detail = "; ".join(
+            f"{'.'.join(str(p) for p in err['loc'])}: {err['msg']}"
+            for err in e.errors()
+        )
+        raise SystemExit(
+            f"ProcWatch: cannot load config {path}: invalid schema: {detail}"
+        ) from None

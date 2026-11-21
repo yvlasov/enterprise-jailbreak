@@ -1,10 +1,16 @@
 secrets/
 .env
 .claude/
+state/
+sandbox/
 __pycache__/
 *.pyc
 .DS_Store
 DESCRIPTION.md
 # private, not part of the project
-DA-ALFA-PROXY.pac
+*.pac
 .venv/
+.agent/
+settings.local.json
+# local backlog/handover doc — carries deployment-specific identifiers
+TODO.md

@@ -2,6 +2,138 @@
 
 Image tags are the unit of release; `docker-compose.yml` pins one.
 
+## v0.9.7 — health "flaps" were CONGESTION, not reconnects: tolerate both
+
+- Differential sampling (36× over 5 s: UDP both resolvers, TCP/53, snx-tun
+  rx counters) proved: probe misses land exactly on rx bursts
+  (100 KB–3.4 MB per 5 s) while the tunnel receives, the interface index
+  never changes and the daemon logs nothing. The snx-rs userspace tunnel
+  is one queue: under load, UDP DNS waits behind bulk data and blows the
+  probe timeout. The controller is NOT reconnecting.
+- `dns-probe.sh` fallback chain: UDP rounds → DNS-over-TCP query →
+  bare TCP connect. A congested UDP path no longer reads as a dead
+  tunnel; a dead path still fails every rung.
+- Health policy: proxies are stopped on the SECOND consecutive miss
+  (was: first), 3/3 unchanged — still degrade + full teardown. One
+  unlucky probe can no longer black out the proxies for 30 s.
+
+## v0.9.6 — DNS health probe: 3 rounds until first OK
+
+- `scripts/dns-probe.sh`: the `*_VPN_HEALTH_DNS` probe now runs up to
+  `DNS_PROBE_ROUNDS` (default 3) rounds of `nslookup -timeout=3 -retry=1`,
+  stopping at first success — ~6 queries spread over ~20 s must fail before
+  the probe reports failure. Rationale measured live: UDP/DNS through a
+  just-(re)established tunnel blips in clusters for minutes after the
+  priming dial (5/18 misses at 5 s spacing; later a single-query drop even
+  on a green path), and the first-miss-stops-proxies policy turned every
+  blip into a 30 s proxy blackout. Worst case stays inside the health
+  loop's 29 s timeout; real failures still degrade normally.
+- Used for both the link gate's health probe and the periodic health check
+  (same rendered command).
+
+## v0.9.5 — document and surface the priming-dial pattern
+
+- Operator-observed: the first dial after a wedge authenticates, stalls at
+  ~90 % finalisation (`ERROR: [ipc]`), and ONE retry with a fresh code
+  succeeds — session provisioning/release is asynchronous server-side.
+  `GATEWAY_IPC_COOLDOWN` (30 s, from v0.9.4) is the pacing that pattern
+  needs; this release only makes the pattern visible: the UI suspect-note
+  now says it, and the README documents it so the first `[ipc]` failure is
+  not misread as corruption.
+
+## v0.9.4 — orphaned proxies served traffic under a STOPPED label
+
+- Field finding: after `health recovered` raced a pill restart,
+  `ProxyRunner.start()` re-spawned over a live daemon — the second
+  `_spawn` overwrote `_proc`/`_pgid`, generation A was orphaned, and its
+  ports kept serving client traffic for an hour while the UI truthfully
+  reported nothing of the sort (state STOPPED, port LISTEN).
+- `ProxyRunner.start()` is now a no-op when its group is alive.
+- `_kill()` gained a final rung: if the port still serves after the group
+  SIGKILL (re-parented daemon), sweep by process name — precise in this
+  single-purpose container — and if even that fails, `stop()` marks the
+  runner FAILED with the port in the message instead of lying.
+- `proxy-run.sh` now forwards TERM/INT to the daemon it supervises.
+  A supervisor that exits on its own trap previously orphaned the daemon
+  child — the root of the survived-every-kill state. UI "kill to restart"
+  semantics unchanged.
+- Gateway budget: `ipc` failures now impose a flat
+  `GATEWAY_IPC_COOLDOWN` (default 30s, no escalation, no jitter) before
+  the next dial. Rationale: the local daemon bounce leaks the
+  gateway-side tunnel session until Check Point expires it, and a full
+  per-user session pool looks exactly like the observed "auth OK,
+  tunnel dies at finalisation" wedge. Pacing the redial lets expiry run.
+- Tests: `tests/gateway.py::test_ipc_pacing`,
+  `tests/smoke.py::test_proxy_double_start`.
+
+## v0.9.3 — stop.timeout truncated the bounce path
+
+- Field logs (2026-11-19): tunnel flapped (internal resolver silent) →
+  3 health failures → DEGRADED → stop ladder correctly detected the stuck
+  daemon and bounced it — but the script hit `stop.timeout: 25` before
+  finishing local DNS teardown, leaving stale zone-forwarders in dnsmasq
+  and an alarming `rc=-1` in the UI. Bounce path worst case:
+  disconnect 10s + SIGTERM grace 5s + SIGKILL + settle 4s + cleanup ≈ 28s.
+  `stop.timeout` 25→40, aligned with `reset.timeout`.
+- No behavior changes beyond the timeout; proxy pills going red on health
+  failure is BY DESIGN (proxies never serve through a tunnel that may not
+  be carrying corporate traffic).
+
+## v0.9.2 — link gate could never pass (DNS wiring deadlock)
+
+- **Root cause of a dial that worked and was still torn down**: the
+  CheckPoint link gate ended with `getent hosts <internal>` THROUGH dnsmasq,
+  while dnsmasq only learns the corporate zone from the `on_healthy` hook,
+  which ran only AFTER the gate passed. The probe was unsatisfiable by
+  construction: auth OK, tunnel carrying, three probes green, gate fails at
+  60s, healthy tunnel killed. v0.9.0 did not hit this because its start
+  script applied DNS inline.
+- The hook now runs before the gate (`manager._start_sequence`), and the
+  `getent` probe is removed from the CheckPoint gate: the sufficient DNS
+  proof is `*_VPN_HEALTH_DNS`/`*_VPN_HEALTH_CMD` answering an internal name
+  DIRECTLY against the corporate resolver over the tunnel. dnsmasq wiring
+  stays local config, not a gate condition.
+- `reset.timeout` 30→40: the first dial's ladder hit the 30s ceiling with a
+  cold daemon (disconnect 10s + bounce with SIGTERM grace + settle + local
+  cleanup can legitimately approach 30s).
+- Regression: `tests/smoke.py::test_dns_prelink` — a synthetic link probe
+  on a file only the hook creates; the gate must see it (RUNNING), proving
+  wiring-before-validating ordering.
+
+## v0.9.1 — gateway pacing and stuck-daemon recovery
+
+- **Gateway contact budget** (`procwatch/gateway.py`): dial attempts are
+  paced as enforced state — `GATEWAY_MIN_DIAL_INTERVAL` (default 15s, the
+  observed 4 dials/min ceiling), exponential cooldown after failed dials
+  (60s → ×2 → 900s, with jitter), class-driven: `ipc` failures are local
+  and cost no gateway cooldown, `auth` gets a flat penalty (account
+  lockout), `noanswer` escalates (the look of a rate-limit block).
+  Persisted under `/var/lib/procwatch` (bind-mounted `./state`) so a
+  container restart cannot wipe a running cooldown. `POST /start|/restart`
+  in cooldown → HTTP 429 + `retry_after`; `/status` gained `gateway`;
+  the UI disables Start/Restart with a live countdown.
+- **OTP reuse guard**: the same human-supplied code inside
+  `GATEWAY_OTP_REUSE_WINDOW` (default 90s) is refused before it can become
+  a failed authentication at the gateway. Only its hash is persisted.
+- **Session-clear ladder** (reset/stop/degrade): best-effort
+  `snxctl disconnect` (10s), and when the daemon does not answer,
+  `snx-daemon.sh restart` — a LOCAL daemon kill/relaunch that also cuts
+  off the connect-retry flood a stuck daemon can aim at the gateway.
+  This replaces both the status-first design and the manual
+  "restart the container" recovery.
+- **Dial script hardening**: phased prompt timeouts (45s, not 150s — an
+  Indeed code does not live that long), the hung `snxctl` is killed on
+  failure, and every failure is emitted as `ERROR: [class]` for the
+  budget. Missing-arg/usage errors are exempt from cooldowns.
+- `scripts/gateway-measure.sh` (manual): per-verb gateway SYN counting to
+  calibrate the budget from measurements instead of comments.
+- `make build`/`make publish` now stamp `$(VERSION)` (v0.9.1) alongside the
+  `latest` alias; compose files pin the stamped tag.
+- Timeouts realigned: `start.timeout` 180→150, `stop.timeout` 10→25.
+- New env: `GATEWAY_*` (documented in `.env.example`). The governor is
+  enabled by the checkpoint entrypoint and disabled when
+  `GATEWAY_STATE_FILE` is empty.
+
 ## v0.6.1
 
 - dnsmasq upstream is rendered from `UPSTREAM_DNS` (default `8.8.8.8`) instead of

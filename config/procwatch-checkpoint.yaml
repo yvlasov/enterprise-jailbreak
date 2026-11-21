@@ -2,33 +2,46 @@ proc:
   name: checkpoint-vpn
 
   # Idempotent teardown — runs before every start so the link always begins clean.
+  # Worst case: disconnect 10s + daemon bounce (SIGTERM grace 5s + SIGKILL)
+  # + settle + local cleanup — 40s keeps the margin.
   reset:
     command: "/opt/vpn/vpn-reset-checkpoint.sh"
-    timeout: 30
+    timeout: 40
 
   start:
     command: "/opt/vpn/vpn-start-checkpoint.sh"
     arg_env: "CHECKPOINT_VPN_OTP"
     arg_required: __ARG_REQUIRED__          # UI refuses to start with an empty arg
     totp_secret_env: "CHECKPOINT_VPN_TOTP_SECRET"   # set it and re-dial goes unattended
-    timeout: 180                # gateway negotiation can outlast the old 120s
+    timeout: 150              # the script now bails on a 45s silent gateway;
+                              # this is only the outer safety net
     ready_match: "Connected since"
     failure_match: "ERROR:"
 
   stop:
     command: "/opt/vpn/vpn-stop-checkpoint.sh"
-    timeout: 10
+    timeout: 40               # disconnect 10s + daemon bounce (TERM grace 5s,
+                              # SIGKILL, settle 4s) + local DNS teardown —
+                              # 25s truncated the bounce path (v0.9.2 field log)
 
-  # "the client says connected" is not "the tunnel is usable" — proxies wait for these
+  # "the client says connected" is not "the tunnel is usable" — proxies wait for these.
+  # The DNS proof is the health probe run DIRECTLY against the corporate
+  # resolver: an answer for an internal name over the tunnel is sufficient.
+  # A THROUGH-dnsmasq check (getent) is deliberately NOT part of the gate —
+  # dnsmasq only knows the zone after the overlay hook, which must not be
+  # gated on its own wiring (deadlock: healthy tunnel, failed probes).
   link:
     iface: "__VPN_IFACE__"
     timeout: 60
     probe_interval: 2
+    # Per-probe cap: dns-probe.sh worst case is ~26s and the 10s default
+    # kills it before its TCP fallbacks — the gate then fails a busy but
+    # healthy tunnel (BUG-03).
+    probe_timeout: 30
     ready_probes:
       - "ip -o link show __VPN_IFACE__"
       - "ip route show dev __VPN_IFACE__ | grep -q ."
       - "__VPN_HEALTH_CMD__"
-      - "getent hosts __VPN_DNS_PROBE__"
 
   health:
     command: "__VPN_HEALTH_CMD__"
@@ -36,7 +49,10 @@ proc:
     success_exit_code: 0
     consecutive_failures: 3
     session_ttl: 0
-    on_degraded: reset        # reset | stop | none — local teardown only, no dial
+    # Run when health turns OK, before the proxies are (re)started: reloads
+    # dnsmasq so it picks up the tunnel's resolvers.
+    on_healthy: "/opt/vpn/dns-overlay.sh apply"
+    on_degraded: stop        # tear the tunnel down as soon as health fails
     # Never re-dial on our own. The gateway's DDoS protection counts connection
     # attempts per source IP, and an automatic reconnect loop is exactly the
     # pattern it blocks. A dropped tunnel stops the proxies, resets the link,
@@ -48,11 +64,11 @@ proc:
 # Started only while the VPN is RUNNING, stopped the moment it isn't.
 proxies:
   - name: dante
-    command: "danted -f /run/danted.conf"
+    command: "/opt/vpn/proxy-run.sh dante danted -f /run/danted.conf"
     listen: 1080
     ready_timeout: 10
   - name: tinyproxy
-    command: "tinyproxy -d -c /run/tinyproxy.conf"
+    command: "/opt/vpn/proxy-run.sh tinyproxy tinyproxy -d -c /run/tinyproxy.conf"
     listen: 8888
     ready_timeout: 10
 

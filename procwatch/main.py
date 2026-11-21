@@ -38,6 +38,7 @@ app = FastAPI(title="ProcWatch", lifespan=lifespan)
 
 # ── request/response models ──────────────────────────────────────────────────
 
+
 class ActionResponse(BaseModel):
     ok: bool
     returncode: int
@@ -58,9 +59,11 @@ class StatusResponse(BaseModel):
     link_probes: list[dict]
     auto_restarts: int
     arg_required: bool
+    gateway: Optional[dict] = None
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
+
 
 async def _parse_arg(request: Request) -> Optional[str]:
     """Accept the OTP however a CLI user is likely to send it.
@@ -97,6 +100,7 @@ async def _parse_arg(request: Request) -> Optional[str]:
 
 # ── helpers ──────────────────────────────────────────────────────────────────
 
+
 def _fmt_uptime(seconds: float) -> str:
     h = int(seconds // 3600)
     m = int((seconds % 3600) // 60)
@@ -119,7 +123,9 @@ def _build_status() -> StatusResponse:
         state=st.state.value,
         uptime=round(st.uptime, 1) if st.uptime is not None else None,
         uptime_human=uptime_human,
-        ttl_remaining=round(st.ttl_remaining, 1) if st.ttl_remaining is not None else None,
+        ttl_remaining=round(st.ttl_remaining, 1)
+        if st.ttl_remaining is not None
+        else None,
         last_health_check_ago=last_ago,
         last_health_ok=st.last_health_ok,
         consecutive_failures=st.consecutive_failures,
@@ -128,13 +134,31 @@ def _build_status() -> StatusResponse:
         link_probes=st.link_probes,
         auto_restarts=st.auto_restarts,
         arg_required=cfg.proc.start.arg_required,
+        gateway=manager.gateway.snapshot() if manager.gateway else None,
     )
+
+
+def _gateway_dial_guard() -> None:
+    """A dial inside the cooldown is what got the source IP blocked in the
+    first place — answer it at the API with a machine-readable retry_after."""
+    rem = manager.gateway_blocked()
+    if rem > 0:
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "message": "gateway cooldown: the corporate gateway "
+                "rate-limits dial attempts per source IP",
+                "retry_after": int(rem) + 1,
+            },
+        )
 
 
 # ── endpoints ────────────────────────────────────────────────────────────────
 
+
 @app.post("/start", response_model=ActionResponse)
 async def start(request: Request):
+    _gateway_dial_guard()
     result = await manager.start(arg=await _parse_arg(request))
     return ActionResponse(
         ok=result.returncode == 0,
@@ -155,6 +179,7 @@ async def stop():
 
 @app.post("/restart", response_model=ActionResponse)
 async def restart(request: Request):
+    _gateway_dial_guard()
     result = await manager.restart(arg=await _parse_arg(request))
     return ActionResponse(
         ok=result.returncode == 0,
@@ -165,6 +190,7 @@ async def restart(request: Request):
 
 @app.get("/status", response_model=StatusResponse)
 async def status():
+    await manager.proxies.refresh_probes()
     return _build_status()
 
 
@@ -183,12 +209,39 @@ async def health():
 @app.get("/alive")
 async def alive():
     """Container liveness — ProcWatch itself is serving. Independent of VPN state."""
-    return {"status": "ok", "proc": cfg.proc.name, "state": manager.status().state.value}
+    return {
+        "status": "ok",
+        "proc": cfg.proc.name,
+        "state": manager.status().state.value,
+    }
 
 
 @app.get("/proxies")
 async def proxies():
+    await manager.proxies.refresh_probes()
     return {"proxies": manager.status().proxies}
+
+
+@app.post("/proxies/{name}/restart")
+async def restart_proxy(name: str):
+    """Kill a proxy and bring it straight back — the UI's proxy button."""
+    runner = manager.proxies.get(name)
+    if runner is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"no such proxy: {name} (have {manager.proxies.names()})",
+        )
+    if manager.status().state != State.RUNNING:
+        raise HTTPException(
+            status_code=409, detail="proxies only run while the VPN is RUNNING"
+        )
+    ok = await runner.restart()
+    st = runner.status()
+    if not ok:
+        raise HTTPException(
+            status_code=500, detail=f"{name} did not come back: {st.get('last_error')}"
+        )
+    return {"ok": True, "proxy": st}
 
 
 @app.get("/output/tail")
@@ -202,9 +255,13 @@ async def output_stream():
     async def generate():
         async for line in manager.stream_live_output():
             yield f"data: {json.dumps(line)}\n\n"
-        yield "data: \"[DONE]\"\n\n"
-    return StreamingResponse(generate(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+        yield 'data: "[DONE]"\n\n'
+
+    return StreamingResponse(
+        generate(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.get("/proxy.pac")
@@ -225,6 +282,7 @@ async def ui():
 
 if __name__ == "__main__":
     import uvicorn
+
     uvicorn.run(
         "main:app",
         host=cfg.host,

@@ -8,7 +8,7 @@ set -euo pipefail
 COOKIE_IMAGE="${FORTI_COOKIE_IMAGE:-yvlasov/forti-cookie}"
 PASS_FILE=""
 
-cleanup() { [ -n "$PASS_FILE" ] && rm -f "$PASS_FILE"; }
+cleanup() { [ -z "$PASS_FILE" ] || rm -f "$PASS_FILE"; }
 trap cleanup EXIT
 
 # forti-cookie reads /run/secrets/vpn_password before falling back to the env
@@ -48,7 +48,7 @@ echo "cookie obtained"
 # Override FORTI_VPN_DNS_ARGS if your openfortivpn build lacks these flags.
 read -ra DNS_ARGS <<< "${FORTI_VPN_DNS_ARGS:---set-dns=0 --pppd-no-peerdns}"
 
-/opt/vpn/dns-overlay.sh apply
+# DNS is applied by ProcWatch when the health check turns OK, not here.
 
 exec openfortivpn "${FORTI_VPN_HOST}:${FORTI_VPN_PORT:-443}" \
     --username="${FORTI_VPN_USER}" \

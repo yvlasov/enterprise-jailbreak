@@ -31,6 +31,13 @@ proc snx_output {} {
 
 proc die {msg} {
     global debug
+    # End the local snxctl too — its socket to the daemon is useless now.
+    # What the daemon does AFTER that is exactly why the gateway budget and
+    # the session-clear ladder exist: a stuck daemon can keep retrying the
+    # connect against the gateway long after this script is gone, and the
+    # next start kills it locally before it can feed the anti-DDoS counter.
+    catch {close}
+    catch {wait}
     puts stderr "ERROR: $msg"
     # The daemon log is not echoed here: it is long, mostly tracing, and the UI
     # is not the place for it. Read it directly when needed:
@@ -52,12 +59,21 @@ if {![info exists env(CHECKPOINT_VPN_PASSWORD)] || $env(CHECKPOINT_VPN_PASSWORD)
 
 set otp      $env(CHECKPOINT_VPN_OTP)
 set password $env(CHECKPOINT_VPN_PASSWORD)
-set timeout  150
+
+# Phased timeouts, not one 150s umbrella. The Indeed OTP is valid for
+# roughly 30-60s: sitting until 150s waiting for a prompt that never comes
+# burns the code, and the same code on the next click becomes an
+# AUTHENTICATION FAILURE — which trips account lockout, worse than the
+# rate limit. 45s of gateway silence is treated as a block, not as patience.
+set timeout  45
 
 # One connect per /start, and nothing else touches the gateway. No pre-flight
-# probe, no retry: the gateway's DDoS protection counts connection attempts,
-# and automated probing is what gets a source IP blocked.
-# /opt/vpn/gateway-check.sh exists for manual use only.
+# probe, no retry: the gateway's DDoS protection counts connection attempts
+# (~4 dials/min observed ceiling), and automated probing is what gets a
+# source IP blocked. Pacing — minimum dial spacing, escalating cooldown
+# after failures, the OTP reuse guard — is enforced by ProcWatch's gateway
+# budget BEFORE this script ever runs. /opt/vpn/gateway-check.sh and
+# /opt/vpn/gateway-measure.sh exist for manual use only.
 puts "connecting to CheckPoint gateway..."
 if {$debug} { puts "debug: snx-rs log level [expr {[info exists env(CHECKPOINT_VPN_LOG_LEVEL)] ? $env(CHECKPOINT_VPN_LOG_LEVEL) : "warning"}]" }
 spawn snxctl connect
@@ -67,8 +83,11 @@ spawn snxctl connect
 expect {
     -re "OTP from your Indeed app:" {}
     -re "(?i)otp.*:\[ \]*$"        {}
-    timeout { die "timed out waiting for the OTP prompt" }
-    eof     { die "snxctl exited before the OTP prompt" }
+    -re "Cannot read reply from the service" {
+        die "\[ipc\] the daemon is not answering snxctl — it is wedged mid-attempt; the next start restarts it locally"
+    }
+    timeout { die "\[noanswer\] gateway sent nothing for 45s — it is silent or rate-limiting us" }
+    eof     { die "\[client\] snxctl exited before the OTP prompt" }
 }
 # Answer at human pace. Replying to the multi-factor challenges instantly makes
 # authentication complete in ~1.3s instead of the ~23s a person takes, and the
@@ -85,8 +104,8 @@ expect {
     -re "Domain Password:"          {}
     -re "(?i)password:\[ \]*$"      {}
     -re "Connected since:"          { puts "Connected since: gateway accepted the session (no password prompt)" ; set skip_password 1 }
-    timeout { die "timed out waiting for the password prompt" }
-    eof     { die "snxctl exited before the password prompt — the OTP may have been rejected" }
+    timeout { die "\[noanswer\] timed out waiting for the password prompt — the OTP may have expired; use a fresh code" }
+    eof     { die "\[auth\] snxctl exited before the password prompt — the OTP was rejected or already consumed" }
 }
 
 if {![info exists skip_password]} {
@@ -97,19 +116,24 @@ if {![info exists skip_password]} {
     puts "password sent"
 
     # Fail fast on a rejection instead of sitting until the timeout.
+    set timeout 30
     expect {
         "Connected since:"            {}
-        -re "(?i)(authentication|login) failed" { die "gateway rejected the credentials" }
-        -re "(?i)access denied"       { die "gateway denied access" }
-        -re "(?i)^error"              { die "snxctl reported an error" }
-        timeout { die "timed out waiting for connection confirmation — snxctl status may say 'Connecting in progress'; run 'snxctl disconnect' before retrying" }
-        eof     { die "snxctl exited without confirming the connection" }
+        -re "Cannot read reply from the service" {
+            die "\[ipc\] the daemon stopped answering during finalisation — it will be restarted locally"
+        }
+        -re "(?i)(authentication|login) failed" { die "\[auth\] gateway rejected the credentials" }
+        -re "(?i)access denied"       { die "\[auth\] gateway denied access" }
+        -re "(?i)^error"              { die "\[client\] snxctl reported an error" }
+        timeout { die "\[noanswer\] timed out waiting for connection confirmation — the gateway never finalised the session" }
+        eof     { die "\[client\] snxctl exited without confirming the connection" }
     }
     # ready_match — the only line ProcWatch looks for.
     puts "Connected since: gateway accepted the session"
 }
 
-catch {exec /opt/vpn/dns-overlay.sh apply} dnsout
-if {$dnsout ne ""} { puts $dnsout }
+# DNS is not applied here. ProcWatch reloads dnsmasq when the health check
+# turns OK, so the resolvers follow the tunnel's actual state rather than the
+# moment this script happened to finish.
 
 exit 0

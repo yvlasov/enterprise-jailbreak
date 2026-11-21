@@ -2,6 +2,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import shlex
 import signal
 import time
 import re
@@ -11,8 +12,14 @@ from enum import Enum
 from typing import Callable, Iterable, Optional
 
 from config import AppConfig, ProcConfig, ProxyConfig
+from gateway import CLASS_IPC, CLASS_LINK, GatewayBudget, classify_start_output
 
 logger = logging.getLogger("procwatch.manager")
+
+# Cap on the start-action live-output buffer. Its siblings are bounded
+# (_proc_tail=500, ProxyRunner._log=200); this one must be too, or a long or
+# flapping session grows it without limit (BUG-07).
+_LIVE_MAX_LINES = 2000
 
 
 class State(str, Enum):
@@ -47,12 +54,14 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 # Lines the web UI does not need. The VPN client's own debug tracing and its
 # repeated certificate warning drown out the few lines that matter.
-_NOISE_RE = re.compile(
-    r"(\bDEBUG\b|\bTRACE\b|Disabling all certificate checks)"
-)
+_NOISE_RE = re.compile(r"(\bDEBUG\b|\bTRACE\b|Disabling all certificate checks)")
 
 
 def is_noise(line: str) -> bool:
+    # A line carrying the failure marker must survive into `combined` for
+    # classify_start_output, even when it also contains DEBUG/TRACE.
+    if "ERROR:" in line:
+        return False
     return bool(_NOISE_RE.search(line))
 
 
@@ -128,8 +137,9 @@ class ManagerStatus:
     auto_restarts: int
 
 
-async def _drain_stream(stream: Optional[asyncio.StreamReader],
-                        sink: Optional[Callable[[str], None]] = None):
+async def _drain_stream(
+    stream: Optional[asyncio.StreamReader], sink: Optional[Callable[[str], None]] = None
+):
     """Keep reading a pipe so the writer never blocks on a full 64K buffer."""
     if stream is None:
         return
@@ -191,7 +201,18 @@ async def _run_command(
         if reason == "ready":
             return CommandResult(0, combined, "", combined), proc
 
-        rc = proc.returncode if proc.returncode is not None else await proc.wait()
+        if reason == "failure":
+            # The client printed the failure marker but may keep running
+            # (Forti uses timeout: -1) — kill it so it cannot linger, then
+            # bound the reap; an untimed wait here hangs the start forever.
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        try:
+            rc = await asyncio.wait_for(proc.wait(), 5)
+        except asyncio.TimeoutError:
+            rc = 1
         return CommandResult(rc if rc is not None else 1, "", combined, combined), None
 
     # Short-lived: read both streams line-by-line until exit or timeout
@@ -205,7 +226,9 @@ async def _run_command(
     stdout_lines: list[str] = []
     stderr_lines: list[str] = []
 
-    async def read_stream(stream: asyncio.StreamReader, dest: list[str], prefix: str = ""):
+    async def read_stream(
+        stream: asyncio.StreamReader, dest: list[str], prefix: str = ""
+    ):
         async for raw in stream:
             line = redact(raw.decode(errors="replace"))
             if is_noise(line):
@@ -253,6 +276,7 @@ async def _run_command(
 
 # ── proxy supervision ────────────────────────────────────────────────────────
 
+
 class ProxyRunner:
     """A proxy daemon whose lifetime is bound to the VPN being RUNNING.
 
@@ -261,7 +285,9 @@ class ProxyRunner:
     device requires a restart, not a reconnect.
     """
 
-    def __init__(self, cfg: ProxyConfig, on_line: Optional[Callable[[str], None]] = None):
+    def __init__(
+        self, cfg: ProxyConfig, on_line: Optional[Callable[[str], None]] = None
+    ):
         self.cfg = cfg
         self.state = ProxyState.STOPPED
         self.last_error: Optional[str] = None
@@ -275,12 +301,27 @@ class ProxyRunner:
         self._want_up = False
         self._detached = False
         self._on_line = on_line
+        # Probing the port opens and drops a TCP connection, and doing that on
+        # every UI poll is what starved Dante's negotiation children. Cache it.
+        self._probe_at: float = 0.0
+        self._probe_ok: bool = False
 
     # -- public -------------------------------------------------------------
 
     async def start(self) -> bool:
         self._want_up = True
         self.restarts = 0
+        # Double-start is a real scenario (a pill restart racing the
+        # health-recovery re-spawn) and _spawn overwrites _proc/_pgid:
+        # spawning over a running daemon ORPHANS it beyond any tracking,
+        # and the port outlives every later kill because the handle moved
+        # to the new generation. Never re-spawn over a live group.
+        if (
+            self.state in (ProxyState.RUNNING, ProxyState.STARTING)
+            and self._group_alive()
+        ):
+            logger.info("proxy %s: start while already running — no-op", self.cfg.name)
+            return True
         return await self._spawn()
 
     async def stop(self):
@@ -288,15 +329,43 @@ class ProxyRunner:
         if self._watch and not self._watch.done():
             self._watch.cancel()
         await self._kill()
-        self.state = ProxyState.STOPPED
+        # Report the truth, not the wish: a proxy that outlived every kill
+        # must not be shown as STOPPED (v0.9.3 field finding: orphaned
+        # daemons served client traffic under a STOPPED label for an hour).
+        if await self._still_serving():
+            self.state = ProxyState.FAILED
+        else:
+            self.state = ProxyState.STOPPED
         self.started_at = None
+
+    async def refresh_probe(self, max_age: float = 8.0) -> bool:
+        """Is the port accepting connections? Cached, so many callers cost one probe."""
+        now = time.monotonic()
+        if now - self._probe_at < max_age:
+            return self._probe_ok
+        if self.cfg.listen:
+            self._probe_ok = await self._probe_port()
+        else:
+            self._probe_ok = self._group_alive()
+        self._probe_at = now
+        return self._probe_ok
+
+    async def restart(self) -> bool:
+        """Stop and start again. The UI uses this as its proxy button."""
+        logger.info("proxy %s: restart requested", self.cfg.name)
+        await self.stop()
+        self._probe_at = 0.0
+        return await self.start()
 
     def status(self) -> dict:
         return {
             "name": self.cfg.name,
             "state": self.state.value,
+            "listening": self._probe_ok,
             "listen": self.cfg.listen,
-            "uptime": round(time.time() - self.started_at, 1) if self.started_at else None,
+            "uptime": round(time.time() - self.started_at, 1)
+            if self.started_at
+            else None,
             "restarts": self.restarts,
             "detached": self._detached,
             "last_error": self.last_error,
@@ -360,7 +429,8 @@ class ProxyRunner:
     async def _probe_port(self) -> bool:
         try:
             _, writer = await asyncio.wait_for(
-                asyncio.open_connection(self.cfg.listen_host, self.cfg.listen), timeout=2
+                asyncio.open_connection(self.cfg.listen_host, self.cfg.listen),
+                timeout=2,
             )
             writer.close()
             try:
@@ -403,7 +473,9 @@ class ProxyRunner:
             if await self._probe_port():
                 return True
             await asyncio.sleep(0.25)
-        self.last_error = f"port {self.cfg.listen} not listening after {self.cfg.ready_timeout:.0f}s"
+        self.last_error = (
+            f"port {self.cfg.listen} not listening after {self.cfg.ready_timeout:.0f}s"
+        )
         return False
 
     async def _watch_exit(self, proc):
@@ -425,8 +497,10 @@ class ProxyRunner:
         # socket.
         if self.cfg.listen and await self._probe_port():
             self._detached = True
-            logger.info("proxy %s: detached from its launcher, supervising by process group",
-                        self.cfg.name)
+            logger.info(
+                "proxy %s: detached from its launcher, supervising by process group",
+                self.cfg.name,
+            )
             while self._want_up and self._group_alive():
                 await asyncio.sleep(5)
             if not self._want_up:
@@ -461,12 +535,33 @@ class ProxyRunner:
         while time.monotonic() < deadline and await self._still_serving():
             await asyncio.sleep(0.25)
         if await self._still_serving():
-            logger.warning("proxy %s: still serving after SIGTERM — SIGKILL group",
-                           self.cfg.name)
+            logger.warning(
+                "proxy %s: still serving after SIGTERM — SIGKILL group", self.cfg.name
+            )
             self._signal_group(pgid, signal.SIGKILL)
             deadline = time.monotonic() + 3
             while time.monotonic() < deadline and await self._still_serving():
                 await asyncio.sleep(0.25)
+
+        if await self._still_serving():
+            # The group kill missed: a handle from a racing re-spawn, or a
+            # daemon that re-parented out of our session (dante does both).
+            # This container is single-purpose, so a name sweep can hit only
+            # this proxy and its supervisor wrapper.
+            logger.warning(
+                "proxy %s: group kill missed — sweeping by process name", self.cfg.name
+            )
+            await self._pkill_daemon()
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline and await self._still_serving():
+                await asyncio.sleep(0.25)
+
+        if await self._still_serving():
+            self.last_error = (
+                f"port {self.cfg.listen} still serving after "
+                "SIGKILL sweep — proxy escaped supervision"
+            )
+            logger.error("proxy %s: %s", self.cfg.name, self.last_error)
 
         if self._drain and not self._drain.done():
             self._drain.cancel()
@@ -483,9 +578,35 @@ class ProxyRunner:
         except (ProcessLookupError, PermissionError):
             pass
 
+    def _daemon_word(self) -> str:
+        """The actual daemon binary from the launch command:
+        /opt/vpn/proxy-run.sh <name> <daemon> [args…] → <daemon>."""
+        parts = shlex.split(self.cfg.command)
+        if len(parts) >= 3 and parts[0].endswith("proxy-run.sh"):
+            return parts[2]
+        return parts[0] if parts else ""
+
+    async def _pkill_daemon(self):
+        daemon = self._daemon_word()
+        if not daemon:
+            return
+        for args in (
+            ("-KILL", "-x", daemon),
+            ("-KILL", "-f", f"proxy-run.sh {self.cfg.name}"),
+        ):
+            proc = await asyncio.create_subprocess_exec(
+                "pkill",
+                *args,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await proc.wait()
+
 
 class ProxyGroup:
-    def __init__(self, cfgs: list[ProxyConfig], on_line: Optional[Callable[[str], None]] = None):
+    def __init__(
+        self, cfgs: list[ProxyConfig], on_line: Optional[Callable[[str], None]] = None
+    ):
         self.runners = [ProxyRunner(c, on_line) for c in cfgs]
 
     async def start_all(self) -> list[str]:
@@ -502,6 +623,19 @@ class ProxyGroup:
     def status(self) -> list[dict]:
         return [r.status() for r in self.runners]
 
+    def get(self, name: str) -> Optional[ProxyRunner]:
+        for r in self.runners:
+            if r.cfg.name == name:
+                return r
+        return None
+
+    def names(self) -> list[str]:
+        return [r.cfg.name for r in self.runners]
+
+    async def refresh_probes(self) -> None:
+        for r in self.runners:
+            await r.refresh_probe()
+
     async def all_listening(self) -> bool:
         for r in self.runners:
             if not await r.is_listening():
@@ -510,6 +644,7 @@ class ProxyGroup:
 
 
 # ── manager ──────────────────────────────────────────────────────────────────
+
 
 class ProcManager:
     def __init__(self, cfg: AppConfig):
@@ -528,37 +663,59 @@ class ProcManager:
         self._link_probes: list[dict] = []
         self._auto_restarts = 0
         self._auto_task: Optional[asyncio.Task] = None
-        # Live output streaming
-        self._live_lines: list[str] = []
+        self._ttl_task: Optional[asyncio.Task] = None
+        # Gateway contact budget — enforced state, because the corporate
+        # gateway rate-limits dial attempts and a restart must not wipe the
+        # cooldown. None when GATEWAY_STATE_FILE is unset (forti, stubs).
+        self.gateway: Optional[GatewayBudget] = (
+            GatewayBudget.from_env() if GatewayBudget.enabled() else None
+        )
+        # Live output streaming — bounded so a long/flapping session cannot
+        # grow it without limit (BUG-07). _live_seq counts appended lines
+        # absolutely, so stream_live_output can skip dropped-front lines.
+        self._live_lines: deque[str] = deque(maxlen=_LIVE_MAX_LINES)
+        self._live_seq: int = 0
         self._live_done: bool = True
-        self.proxies = ProxyGroup(cfg.proxies, self._live_append)
+        # Proxy output goes only to each runner's bounded log (the UI proxy
+        # accordion), NOT into the start live stream: dante logs every
+        # connection, so feeding it here grew _live_lines for the whole
+        # RUNNING lifetime (BUG-07).
+        self.proxies = ProxyGroup(cfg.proxies)
 
     # ── live output ──────────────────────────────────────────────────────────
 
     def _live_reset(self):
-        self._live_lines = []
+        self._live_lines = deque(maxlen=_LIVE_MAX_LINES)
+        self._live_seq = 0
         self._live_done = False
 
     def _live_append(self, line: str):
         self._live_lines.append(line)
+        self._live_seq += 1
 
     def _live_finish(self):
         self._live_done = True
 
     async def stream_live_output(self):
-        """Async generator — yields lines as they're produced by the running command."""
+        """Async generator — yields lines as they're produced by the running command.
+
+        The buffer is a bounded deque; ``idx`` is an absolute sequence number,
+        so a consumer that falls behind skips dropped-front lines instead of
+        indexing out of range. Terminates once ``_live_done`` and all lines are
+        drained (main.py then emits the ``[DONE]`` sentinel).
+        """
         idx = 0
         while True:
-            while idx < len(self._live_lines):
-                yield self._live_lines[idx]
+            base = self._live_seq - len(self._live_lines)
+            if idx < base:
+                idx = base
+            if idx < self._live_seq:
+                yield self._live_lines[idx - base]
                 idx += 1
-            if self._live_done and idx >= len(self._live_lines):
+            elif self._live_done:
                 break
-            await asyncio.sleep(0.05)
-        # Drain any final lines added after done flag
-        while idx < len(self._live_lines):
-            yield self._live_lines[idx]
-            idx += 1
+            else:
+                await asyncio.sleep(0.05)
 
     def output_tail(self) -> list[str]:
         return list(self._proc_tail)
@@ -567,8 +724,18 @@ class ProcManager:
 
     async def start(self, arg: Optional[str] = None) -> CommandResult:
         async with self._lock:
-            if self._state in (State.RUNNING, State.STARTING, State.RESETTING, State.LINKING):
+            if self._state in (
+                State.RUNNING,
+                State.STARTING,
+                State.RESETTING,
+                State.LINKING,
+            ):
                 return CommandResult(0, "", "already running", "already running")
+            # Budget before state: a blocked dial must not churn RESETTING and
+            # must not consume the attempt the cooldown is protecting.
+            blocked = self._gateway_block(arg)
+            if blocked is not None:
+                return blocked
             # claim the state inside the lock so a second /start can't race in
             self._set_state(State.RESETTING)
 
@@ -587,7 +754,9 @@ class ProcManager:
             self._set_state(State.RESETTING)
             self._live_append("[reset] restoring link to a clean state\n")
             reset_result, _ = await _run_command(
-                self.cfg.reset.command, self.cfg.reset.timeout, on_line=self._live_append
+                self.cfg.reset.command,
+                self.cfg.reset.timeout,
+                on_line=self._live_append,
             )
             self._log_action("reset", reset_result)
             if reset_result.returncode != 0:
@@ -602,6 +771,11 @@ class ProcManager:
         extra_env = {}
         if resolved and self.cfg.start.arg_env:
             extra_env[self.cfg.start.arg_env] = resolved
+
+        if self.gateway:
+            self.gateway.note_dial_started()
+            if arg:
+                self.gateway.note_arg(arg)
 
         result, live_proc = await _run_command(
             self.cfg.start.command,
@@ -629,21 +803,40 @@ class ProcManager:
                 dialed = True
 
         if not dialed:
+            self._record_dial_failure(result)
             async with self._lock:
                 self._set_state(State.FAILED)
             return result
 
-        # 4. wait for the tunnel to become usable, not merely present
+        # 4. wire the tunnel's DNS into dnsmasq, THEN verify the tunnel is
+        #    usable. Order matters: one readiness probe resolves the internal
+        #    name THROUGH dnsmasq, and dnsmasq only learns the corporate
+        #    zone after the overlay is applied — validating before wiring is
+        #    a guaranteed deadlock that tears down a healthy tunnel. The
+        #    hook is idempotent (write servers-file + SIGHUP); the health
+        #    loop re-runs it when health turns OK again.
+        await self._on_healthy_hook()
+
         self._set_state(State.LINKING)
         if not await self._await_link_ready():
             self._live_append("[link] probes did not pass — tunnel is not usable\n")
+            self._record_failure_class(CLASS_LINK)
             await self._teardown_after_failure()
             async with self._lock:
                 self._set_state(State.FAILED)
-            return CommandResult(1, result.stdout, "link probes failed",
-                                 result.combined + "\n[link] probes failed")
+            # Overwrite the dial's rc-0 log so the UI's rc matches the FAILED
+            # badge; keep the dial transcript for diagnosis.
+            link_result = CommandResult(
+                1,
+                result.stdout,
+                "link probes failed",
+                result.combined + "\n[link] probes failed",
+            )
+            self._log_action("start", link_result)
+            return link_result
 
-        # 5. only now may the proxies exist
+        # 5. bring the proxies up. DNS and proxies are driven by health
+        #    from here on, not by the connect script.
         failures = await self.proxies.start_all()
         if failures:
             msg = "; ".join(failures)
@@ -651,7 +844,10 @@ class ProcManager:
             logger.error("proxy start failed: %s", msg)
 
         async with self._lock:
+            self._last_health_ok = True
             self._mark_running()
+        if self.gateway:
+            self.gateway.note_success()
         self._live_append("[ok] tunnel up, proxies up\n")
         return result
 
@@ -695,9 +891,14 @@ class ProcManager:
             last_health_check=self._last_health_check,
             last_health_ok=self._last_health_ok,
             consecutive_failures=self._consecutive_failures,
-            action_logs={k: {"action": v.action, "timestamp": v.timestamp,
-                              "result": v.result.to_dict() if v.result else None}
-                         for k, v in self._action_logs.items()},
+            action_logs={
+                k: {
+                    "action": v.action,
+                    "timestamp": v.timestamp,
+                    "result": v.result.to_dict() if v.result else None,
+                }
+                for k, v in self._action_logs.items()
+            },
             proxies=self.proxies.status(),
             link_probes=list(self._link_probes),
             auto_restarts=self._auto_restarts,
@@ -705,6 +906,60 @@ class ProcManager:
 
     async def proxies_healthy(self) -> bool:
         return await self.proxies.all_listening()
+
+    # ── gateway budget ──────────────────────────────────────────────────────
+
+    # Args rejected before a dial ever starts — charging cooldown for these
+    # would punish the operator for a typo, not the gateway for a retry.
+    _USAGE_ERRORS = ("no OTP supplied", "CHECKPOINT_VPN_PASSWORD is not set")
+
+    def gateway_blocked(self) -> float:
+        """Seconds until a dial is allowed; 0 when unbounded/no governor."""
+        return self.gateway.blocked_seconds() if self.gateway else 0.0
+
+    def _gateway_block(self, arg: Optional[str]) -> Optional[CommandResult]:
+        if not self.gateway:
+            return None
+        rem = self.gateway.blocked_seconds()
+        if rem > 0:
+            msg = (
+                f"gateway cooldown: next dial in {rem:.0f}s "
+                f"(last failure: {self.gateway.last_class or 'spacing'}) — "
+                "the corporate gateway rate-limits dial attempts; "
+                "wait it out, see GET /status -> gateway"
+            )
+            return CommandResult(75, "", msg, msg)
+        if arg and self.gateway.arg_reused(arg):
+            msg = (
+                "that code was already submitted on the previous attempt — "
+                "OTP codes are single-use; a stale code becomes an "
+                "authentication failure at the gateway and feeds account "
+                "lockout. Wait for the next code."
+            )
+            return CommandResult(76, "", msg, msg)
+        return None
+
+    def _record_dial_failure(self, result: CommandResult):
+        if not self.gateway:
+            return
+        text = result.combined or ""
+        if any(s in text for s in self._USAGE_ERRORS):
+            return
+        self._record_failure_class(classify_start_output(text))
+
+    def _record_failure_class(self, klass: str):
+        if not self.gateway:
+            return
+        self.gateway.note_failure(klass)
+        rem = self.gateway.blocked_seconds()
+        extra = (
+            " — next start restarts the daemon locally first"
+            if self.gateway.daemon_suspect
+            else ""
+        )
+        self._live_append(
+            f"[gateway] dial failed ({klass}); next dial in {rem:.0f}s{extra}\n"
+        )
 
     # ── internals ───────────────────────────────────────────────────────────
 
@@ -737,7 +992,9 @@ class ProcManager:
 
     async def _await_link_ready(self) -> bool:
         probes = list(self.cfg.link.ready_probes)
-        self._link_probes = [{"command": p, "ok": False, "output": None} for p in probes]
+        # BUG-25: unrun probes carry ok=None so /status can tell "not run"
+        # (gate broke on an earlier probe) apart from "ran and failed".
+        self._link_probes = [{"command": p, "ok": None, "output": None} for p in probes]
         if not probes:
             return True
 
@@ -745,7 +1002,9 @@ class ProcManager:
         while time.monotonic() < deadline:
             all_ok = True
             for entry in self._link_probes:
-                res, _ = await _run_command(entry["command"], timeout=10)
+                res, _ = await _run_command(
+                    entry["command"], timeout=self.cfg.link.probe_timeout
+                )
                 entry["ok"] = res.returncode == 0
                 entry["output"] = res.combined[-200:] if res.combined else ""
                 if not entry["ok"]:
@@ -797,8 +1056,24 @@ class ProcManager:
             self._auto_task.cancel()
         self._auto_task = None
 
+    def _clear_ttl_task(self, _task: asyncio.Task) -> None:
+        self._ttl_task = None
+
     def _log_action(self, action: str, result: CommandResult):
-        self._action_logs[action] = ActionLog(action=action, timestamp=time.time(), result=result)
+        self._action_logs[action] = ActionLog(
+            action=action, timestamp=time.time(), result=result
+        )
+
+    async def _on_healthy_hook(self):
+        """Runs when health turns OK, before proxies start. Reloads dnsmasq so the
+        resolvers follow the tunnel rather than the connect script's timing."""
+        cmd = self.cfg.health.on_healthy
+        if not cmd:
+            return
+        result, _ = await _run_command(cmd, timeout=20, on_line=self._live_append)
+        self._log_action("on_healthy", result)
+        if result.returncode != 0:
+            logger.warning("on_healthy hook failed rc=%d", result.returncode)
 
     async def _enter_degraded(self, reason: str):
         """Tunnel is unusable — tear the proxies down before anything can use them."""
@@ -811,10 +1086,14 @@ class ProcManager:
             result, _ = await _run_command(self.cfg.stop.command, self.cfg.stop.timeout)
             self._log_action("stop", result)
             await self._kill_running_proc()
+            self._started_at = None
         elif action == "reset" and self.cfg.reset:
-            result, _ = await _run_command(self.cfg.reset.command, self.cfg.reset.timeout)
+            result, _ = await _run_command(
+                self.cfg.reset.command, self.cfg.reset.timeout
+            )
             self._log_action("reset", result)
             await self._kill_running_proc()
+            self._started_at = None
 
         self._schedule_auto_restart()
 
@@ -823,8 +1102,10 @@ class ProcManager:
         if not cfg.auto_restart:
             return
         if not self._can_auto_start():
-            logger.info("auto_restart enabled but re-dial needs an interactive arg — "
-                        "waiting for POST /start")
+            logger.info(
+                "auto_restart enabled but re-dial needs an interactive arg — "
+                "waiting for POST /start"
+            )
             return
         if cfg.max_auto_restarts and self._auto_restarts >= cfg.max_auto_restarts:
             logger.warning("auto-restart budget exhausted (%d)", self._auto_restarts)
@@ -851,7 +1132,10 @@ class ProcManager:
             while True:
                 await asyncio.sleep(cfg.interval)
 
-                if self._running_proc is not None and self._running_proc.returncode is not None:
+                if (
+                    self._running_proc is not None
+                    and self._running_proc.returncode is not None
+                ):
                     rc = self._running_proc.returncode
                     async with self._lock:
                         await self._kill_running_proc()
@@ -861,10 +1145,15 @@ class ProcManager:
                 if cfg.session_ttl > 0 and self._started_at:
                     if time.time() - self._started_at >= cfg.session_ttl:
                         logger.info("session TTL expired, stopping")
-                        asyncio.create_task(self.stop())
+                        # Hold a strong reference: the loop only keeps weak
+                        # refs, so an unreferenced task can be GC'd mid-run.
+                        self._ttl_task = asyncio.create_task(self.stop())
+                        self._ttl_task.add_done_callback(self._clear_ttl_task)
                         return
 
-                result, _ = await _run_command(cfg.command, timeout=max(cfg.interval - 1, 5))
+                result, _ = await _run_command(
+                    cfg.command, timeout=max(cfg.interval - 1, 5)
+                )
                 self._last_health_check = time.time()
                 self._log_action("health", result)
 
@@ -875,19 +1164,49 @@ class ProcManager:
                     ok = False
 
                 if ok:
+                    recovered = not self._last_health_ok
                     async with self._lock:
                         self._last_health_ok = True
                         self._consecutive_failures = 0
+                    if recovered:
+                        # Health came back: reload DNS, then bring the proxies
+                        # up again. They were stopped on the first failure.
+                        logger.info(
+                            "health recovered — reloading DNS and restarting proxies"
+                        )
+                        self._live_append(
+                            "[health] recovered — reloading DNS, restarting proxies\n"
+                        )
+                        await self._on_healthy_hook()
+                        await self.proxies.start_all()
                     continue
 
                 async with self._lock:
                     self._last_health_ok = False
                     self._consecutive_failures += 1
-                logger.warning("health fail %d/%d", self._consecutive_failures,
-                               cfg.consecutive_failures)
+                if self._consecutive_failures == 2:
+                    # Proxies go down on the SECOND consecutive miss, not the
+                    # first. Measured live 2026-11-19: single misses happen on
+                    # a BUSY-but-healthy tunnel — UDP DNS queues behind rx
+                    # bursts (100 KB–3.4 MB per 5 s) and blows the probe
+                    # timeout while the data plane is fine. 3/3 remains the
+                    # real tunnel-loss degrade with full teardown.
+                    logger.info(
+                        "health failing twice — stopping proxies until it recovers"
+                    )
+                    self._live_append(
+                        "[health] failing — proxies stopped until it recovers\n"
+                    )
+                    await self.proxies.stop_all()
+                logger.warning(
+                    "health fail %d/%d",
+                    self._consecutive_failures,
+                    cfg.consecutive_failures,
+                )
                 if self._consecutive_failures >= cfg.consecutive_failures:
                     await self._enter_degraded(
-                        f"{self._consecutive_failures} consecutive health failures")
+                        f"{self._consecutive_failures} consecutive health failures"
+                    )
                     return
 
         except asyncio.CancelledError:
