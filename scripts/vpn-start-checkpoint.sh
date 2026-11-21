@@ -15,8 +15,7 @@ log_user 1
 set debug 0
 if {[info exists env(CHECKPOINT_VPN_DEBUG)] && $env(CHECKPOINT_VPN_DEBUG) eq "1"} {
     set debug 1
-    catch {exec touch /run/vpn-session.log}
-    catch {exec chmod 600 /run/vpn-session.log}
+    catch {exec sh -c {umask 077; touch /run/vpn-session.log}}
     # exp_internal records every byte sent and received. log_file is not used:
     # it honours log_user 0 and would silently produce an empty file.
     exp_internal -f /run/vpn-session.log 0
@@ -49,11 +48,11 @@ proc die {msg} {
 }
 
 if {![info exists env(CHECKPOINT_VPN_OTP)] || $env(CHECKPOINT_VPN_OTP) eq ""} {
-    puts stderr "ERROR: no OTP supplied — set CHECKPOINT_VPN_OTP"
+    puts stderr "ERROR: [usage] no OTP supplied — set CHECKPOINT_VPN_OTP"
     exit 1
 }
 if {![info exists env(CHECKPOINT_VPN_PASSWORD)] || $env(CHECKPOINT_VPN_PASSWORD) eq ""} {
-    puts stderr "ERROR: CHECKPOINT_VPN_PASSWORD is not set"
+    puts stderr "ERROR: [usage] CHECKPOINT_VPN_PASSWORD is not set"
     exit 1
 }
 

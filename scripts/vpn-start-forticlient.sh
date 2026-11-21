@@ -41,7 +41,7 @@ cleanup
 PASS_FILE=""
 
 COOKIE=$(echo "$OUTPUT" | sed -n 's/^FORTI_VPN_COOKIE=//p')
-[ -n "$COOKIE" ] || { echo "ERROR: cookie not found in forti-cookie output"; echo "$OUTPUT"; exit 1; }
+[ -n "$COOKIE" ] || { echo "ERROR: cookie not found in forti-cookie output (full output suppressed — may contain secrets)"; exit 1; }
 echo "cookie obtained"
 
 # DNS is handled by our dnsmasq — stop openfortivpn from rewriting resolv.conf.

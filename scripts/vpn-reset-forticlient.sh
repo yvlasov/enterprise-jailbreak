@@ -5,12 +5,12 @@ set +e
 IFACE="${FORTI_VPN_IFACE:-ppp0}"
 
 echo "[reset] terminating openfortivpn"
-pkill -TERM -f openfortivpn 2>/dev/null
+pkill -TERM -x openfortivpn 2>/dev/null
 for _ in $(seq 1 10); do
-    pgrep -f openfortivpn >/dev/null || break
+    pgrep -x openfortivpn >/dev/null || break
     sleep 1
 done
-pkill -KILL -f openfortivpn 2>/dev/null
+pkill -KILL -x openfortivpn 2>/dev/null
 
 # openfortivpn drives pppd; a stranded pppd keeps ppp0 alive.
 pkill -TERM pppd 2>/dev/null

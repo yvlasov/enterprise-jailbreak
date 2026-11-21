@@ -524,7 +524,7 @@
     padding: 8px 16px;
     font-size: 13px;
     color: var(--text);
-    animation: toastIn 0.2s ease, toastOut 0.3s ease 2.5s forwards;
+    animation: toastIn 0.2s ease, toastOut 0.3s ease var(--toast-out-delay, 2.5s) forwards;
     pointer-events: auto;
   }
 
@@ -816,8 +816,8 @@ async function restartProxy(name) {
   }
 }
 
-const ACTION_ORDER = ['reset', 'start', 'stop', 'restart', 'health'];
-const ACTION_LABELS = { reset: 'link reset', start: 'start', stop: 'stop', restart: 'restart', health: 'health check' };
+const ACTION_ORDER = ['reset', 'start', 'stop', 'health', 'on_healthy'];
+const ACTION_LABELS = { reset: 'link reset', start: 'start', stop: 'stop', health: 'health check', on_healthy: 'on_healthy hook' };
 
 function renderLogs(logs) {
   const container = document.getElementById('logsContainer');
@@ -882,6 +882,7 @@ async function doAction(action) {
   btn.disabled = true;
   btn.classList.add('loading');
 
+  let gwBlocked = false;
   try {
     if (action === 'start' || action === 'restart') startLiveStream();
 
@@ -893,14 +894,19 @@ async function doAction(action) {
     });
     const data = await res.json();
     if (res.status === 429) {
+      gwBlocked = true;
       const d = (data && typeof data.detail === 'object') ? data.detail : {};
       toast(`gateway cooldown — next dial in ${d.retry_after || '?'}s`, 'err', 9000);
     } else if ((data.returncode === 75 || data.returncode === 76) && data.output) {
       toast(data.output, 'err', 9000);
     } else {
+      // Neutralise no-op responses (already running / stop in progress):
+      // rc 0 + ok:true would otherwise toast "start ✓" / "stop ✓".
+      const noop = data.output && (data.output.includes('already running')
+          || data.output.includes('stop in progress'));
       toast(
-        action + (data.ok ? ' ✓' : ' ✗ rc=' + data.returncode),
-        data.ok ? 'ok' : 'err'
+        noop ? data.output : (action + (data.ok ? ' ✓' : ' ✗ rc=' + data.returncode)),
+        noop ? '' : (data.ok ? 'ok' : 'err')
       );
     }
     // Single-use codes: never leave one sitting in the field.
@@ -910,8 +916,9 @@ async function doAction(action) {
   } catch(e) {
     toast(action + ' failed: ' + e.message, 'err');
   } finally {
-    btn.disabled = false;
     btn.classList.remove('loading');
+    // Let renderGateway own the disabled state during cooldown.
+    if (!gwBlocked) btn.disabled = false;
   }
 }
 
@@ -948,6 +955,9 @@ function toast(msg, cls = '', ms = 3000) {
   const el   = document.createElement('div');
   el.className = 'toast ' + cls;
   el.textContent = msg;
+  // Drive toastOut delay from the ms argument: total visible time = ms,
+  // toastIn takes 0.2s, toastOut takes 0.3s → delay = ms/1000 - 0.3.
+  el.style.setProperty('--toast-out-delay', (ms / 1000 - 0.3) + 's');
   wrap.appendChild(el);
   setTimeout(() => el.remove(), ms);
 }

@@ -12,7 +12,13 @@ from enum import Enum
 from typing import Callable, Iterable, Optional
 
 from config import AppConfig, ProcConfig, ProxyConfig
-from gateway import CLASS_IPC, CLASS_LINK, GatewayBudget, classify_start_output
+from gateway import (
+    CLASS_IPC,
+    CLASS_LINK,
+    CLASS_USAGE,
+    GatewayBudget,
+    classify_start_output,
+)
 
 logger = logging.getLogger("procwatch.manager")
 
@@ -75,17 +81,36 @@ class Redactor:
 
     def __init__(self):
         self._extra: set[str] = set()
+        self._env_names: set[str] = set()
+        self._extra_cache: tuple[str, ...] = ()
+        self._extra_valid: bool = True
 
     def add(self, secret: Optional[str]):
         if secret and len(secret) >= 4:
             self._extra.add(secret)
+            self._extra_valid = False
+
+    def register_env_names(self, names: Iterable[str]):
+        """Register additional env-var names whose values should be redacted."""
+        for name in names:
+            if name:
+                self._env_names.add(name)
 
     def _secrets(self) -> Iterable[str]:
+        # Env vars are scanned fresh each call (they can change between calls);
+        # _extra is cached and invalidated only when add() registers a new value.
         for var in _SECRET_ENV_VARS:
             val = os.environ.get(var)
             if val and len(val) >= 4:
                 yield val
-        yield from self._extra
+        for name in self._env_names:
+            val = os.environ.get(name)
+            if val and len(val) >= 4:
+                yield val
+        if not self._extra_valid:
+            self._extra_cache = tuple(self._extra)
+            self._extra_valid = True
+        yield from self._extra_cache
 
     def __call__(self, text: str) -> str:
         if not text:
@@ -93,7 +118,16 @@ class Redactor:
         text = strip_ansi(text)
         for secret in self._secrets():
             if secret in text:
-                text = text.replace(secret, "*" * 6)
+                # Short numeric secrets: use word-boundary masking so
+                # digit runs inside timestamps are not corrupted.
+                if len(secret) <= 8 and secret.isdigit():
+                    text = re.sub(
+                        r"(?<!\d)" + re.escape(secret) + r"(?!\d)",
+                        "*" * 6,
+                        text,
+                    )
+                else:
+                    text = text.replace(secret, "*" * 6)
         return text
 
 
@@ -698,6 +732,11 @@ class ProcManager:
         # connection, so feeding it here grew _live_lines for the whole
         # RUNNING lifetime (BUG-07).
         self.proxies = ProxyGroup(cfg.proxies)
+        # Register configurable secret env-var names so their values are
+        # also redacted from command output (SEC-06).
+        redact.register_env_names(
+            [cfg.proc.start.arg_env, cfg.proc.start.totp_secret_env]
+        )
 
     # ── live output ──────────────────────────────────────────────────────────
 
@@ -936,7 +975,10 @@ class ProcManager:
 
     # Args rejected before a dial ever starts — charging cooldown for these
     # would punish the operator for a typo, not the gateway for a retry.
-    _USAGE_ERRORS = ("no OTP supplied", "CHECKPOINT_VPN_PASSWORD is not set")
+    # Usage errors are now detected via the `[usage]` marker in script output
+    # (CLASS_USAGE). The gateway classifier recognizes it and exempts it from
+    # cooldown. Kept as a fallback for legacy output that lacks the marker.
+    _USAGE_ERRORS: tuple[str, ...] = ()
 
     def gateway_blocked(self) -> float:
         """Seconds until a dial is allowed; 0 when unbounded/no governor."""
@@ -970,7 +1012,10 @@ class ProcManager:
         text = result.combined or ""
         if any(s in text for s in self._USAGE_ERRORS):
             return
-        self._record_failure_class(classify_start_output(text))
+        klass = classify_start_output(text)
+        if klass == CLASS_USAGE:
+            return
+        self._record_failure_class(klass)
 
     def _record_failure_class(self, klass: str):
         if not self.gateway:
@@ -1027,6 +1072,13 @@ class ProcManager:
         while time.monotonic() < deadline:
             all_ok = True
             for entry in self._link_probes:
+                # Check the deadline BEFORE each probe so a slow probe
+                # cannot overrun link.timeout by more than one probe_timeout.
+                # A deadline stop is NOT a pass: unrun probes must not let
+                # the gate report success (all_ok starts True each round).
+                if time.monotonic() >= deadline:
+                    all_ok = False
+                    break
                 res, _ = await _run_command(
                     entry["command"], timeout=self.cfg.link.probe_timeout
                 )

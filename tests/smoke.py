@@ -33,6 +33,7 @@ from manager import (  # noqa: E402
     ProcManager,
     ProxyRunner,
     ProxyState,
+    Redactor,
     State,
     _run_command,
     redact,
@@ -1093,6 +1094,230 @@ async def test_teardown_consistency(flag: str):
     shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+# ── discrimination tests for P2 hardening group ────────────────────────────────
+
+
+async def test_link_gate_deadline_per_probe(flag: str):
+    """BUG-26: deadline checked BEFORE each probe, not just between rounds.
+    Four slow PASSING probes (1.5s each), link.timeout=2, probe_timeout=3:
+    pre-fix the round runs all four (~6s) and the gate passes LATE (RUNNING);
+    post-fix the gate stops at the deadline + at most one probe and FAILS.
+    (Failing probes would not discriminate — the first-failure break already
+    limits each round to one probe.)"""
+    section("BUG-26: deadline checked before each probe")
+    cfg = base_config(flag)
+    cfg.proc.link.timeout = 2
+    cfg.proc.link.probe_timeout = 3
+    cfg.proc.link.probe_interval = 0.1
+    cfg.proc.link.ready_probes = ["sleep 1.5; true"] * 4
+    m = ProcManager(cfg)
+    t0 = time.monotonic()
+    await m.start()
+    elapsed = time.monotonic() - t0
+    st = m.status()
+    # Overrun bound: one probe_timeout past the deadline (+1s scheduling slack,
+    # + the dial/hook prefix which is identical pre/post fix).
+    max_allowed = cfg.proc.link.timeout + cfg.proc.link.probe_timeout + 1
+    check(
+        f"total gate time ≤ timeout+probe_timeout+slack ({elapsed:.1f}s ≤ {max_allowed}s)",
+        elapsed <= max_allowed,
+    )
+    check(
+        f"state FAILED — gate stopped at deadline (got {st.state.value})",
+        st.state == State.FAILED,
+    )
+    await m.stop()
+
+
+def test_redaction_config_env_names():
+    """SEC-06: a configured arg_env value is masked; a 6-digit code
+    embedded in a longer digit run (timestamp) is NOT corrupted;
+    a standalone code IS masked."""
+    section("SEC-06: redaction with config env names + word-boundary masking")
+    # Set up env vars
+    os.environ["SEC06_TEST_ARG"] = "mysecretarg"
+    os.environ["SEC06_TEST_TOTP"] = "JBSWY3DPEHPK3PXP"
+    try:
+        # Register the env names
+        test_redact = Redactor()
+        test_redact.register_env_names(["SEC06_TEST_ARG", "SEC06_TEST_TOTP"])
+        test_redact.add("999999")  # standalone OTP
+
+        # Configured arg_env value is masked
+        text1 = "pty echo: mysecretarg is the code"
+        result1 = test_redact(text1)
+        check("configured arg_env value is masked", "mysecretarg" not in result1)
+
+        # Configured totp env value is masked
+        text2 = "output contains JBSWY3DPEHPK3PXP somewhere"
+        result2 = test_redact(text2)
+        check("configured TOTP env value is masked", "JBSWY3DPEHPK3PXP" not in result2)
+
+        # Standalone 6-digit code IS masked
+        text3 = "the code is 999999 now"
+        result3 = test_redact(text3)
+        check("standalone 6-digit code is masked", "999999" not in result3)
+
+        # Standalone short numeric (≥4 chars) IS masked
+        test_redact.add("1234")
+        text5 = "otp=1234 end"
+        result5 = test_redact(text5)
+        check("short standalone numeric is masked", "1234" not in result5)
+
+        # 6-digit code embedded in a longer digit run is NOT corrupted
+        test_redact3 = Redactor()
+        test_redact3.add("999999")
+        # "123999999456" contains "999999" as a substring within a longer run
+        text6 = "ts=123999999456 end"
+        result6 = test_redact3(text6)
+        check(
+            "longer digit run preserved",
+            "123999999456" in result6,
+        )
+        check(
+            "embedded 6-digit code not masked (part of longer run)",
+            "999999" in result6,
+        )
+    finally:
+        os.environ.pop("SEC06_TEST_ARG", None)
+        os.environ.pop("SEC06_TEST_TOTP", None)
+
+
+def test_redaction_cache():
+    """SEC-06: env scan is cached and invalidated when add() registers a new value."""
+    section("SEC-06: redaction cache invalidation")
+    os.environ["CACHE_TEST"] = "cached_secret"
+    try:
+        r = Redactor()
+        r.register_env_names(["CACHE_TEST"])
+        # First call: cache populated
+        r("cached_secret appears")
+        # Add a new secret → cache invalidated
+        r.add("new_secret")
+        # Second call: must include both
+        result = r("cached_secret and new_secret here")
+        check("cached secret still masked after add()", "cached_secret" not in result)
+        check("new secret also masked", "new_secret" not in result)
+    finally:
+        os.environ.pop("CACHE_TEST", None)
+
+
+async def test_usage_classification():
+    """CLN-07: [usage] marker classified as CLASS_USAGE and exempt from cooldown.
+    Pre-fix: hardcoded strings checked → Forti usage charged.
+    Post-fix: classify_start_output returns CLASS_USAGE → exempt."""
+    section("CLN-07: usage classification exempts from cooldown")
+    from gateway import CLASS_USAGE, classify_start_output
+
+    # [usage] marker → CLASS_USAGE
+    check(
+        "[usage] marker classified as usage",
+        classify_start_output("ERROR: [usage] no OTP supplied") == CLASS_USAGE,
+    )
+    check(
+        "[usage] marker with Forti text classified as usage",
+        classify_start_output("ERROR: [usage] password not set") == CLASS_USAGE,
+    )
+    # Bare ERROR without class → client (unchanged)
+    check(
+        "bare ERROR still classified as client",
+        classify_start_output("ERROR: something broke") == "client",
+    )
+
+
+def test_procmanager_usage_exemption():
+    """CLN-07: ProcManager._record_dial_failure exempts CLASS_USAGE from cooldown."""
+    section("CLN-07: manager exempts usage class from cooldown")
+    from gateway import CLASS_USAGE
+
+    tmpdir = tempfile.mkdtemp(prefix="smoke-cln07.")
+    state = os.path.join(tmpdir, "state.json")
+    os.environ["GATEWAY_STATE_FILE"] = state
+    os.environ["GATEWAY_MIN_DIAL_INTERVAL"] = "0"
+    try:
+        m = ProcManager(base_config(tempfile.mktemp()))
+        m.gateway.cooldown_until = 0.0  # reset cooldown
+
+        # Simulate a usage-class failure result
+        from manager import CommandResult
+
+        usage_result = CommandResult(
+            1,
+            "",
+            "ERROR: [usage] password is not set",
+            "ERROR: [usage] password is not set",
+        )
+        m._record_dial_failure(usage_result)
+        check(
+            "usage-class failure does NOT charge cooldown",
+            m.gateway.fail_count == 0,
+        )
+
+        # Simulate a non-usage failure → should charge
+        fail_result = CommandResult(
+            1,
+            "",
+            "ERROR: [noanswer] gateway silent",
+            "ERROR: [noanswer] gateway silent",
+        )
+        m._record_dial_failure(fail_result)
+        check(
+            "non-usage failure DOES charge cooldown",
+            m.gateway.fail_count == 1,
+        )
+    finally:
+        for k in ("GATEWAY_STATE_FILE", "GATEWAY_MIN_DIAL_INTERVAL"):
+            os.environ.pop(k, None)
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def test_bash_n_scripts():
+    """CLN-10 / SEC-02 / SEC-05: bash -n passes on all edited bash scripts."""
+    section("bash -n: syntax check on edited bash scripts")
+    scripts = [
+        "scripts/vpn-start-forticlient.sh",
+        "scripts/vpn-reset-forticlient.sh",
+        "scripts/vpn-stop-forticlient.sh",
+        "entrypoint.sh",
+    ]
+    for script in scripts:
+        path = REPO / script
+        if path.exists():
+            import subprocess
+
+            result = subprocess.run(
+                ["bash", "-n", str(path)],
+                capture_output=True,
+                text=True,
+            )
+            check(f"bash -n {script}", result.returncode == 0)
+
+
+def test_entrypoint_no_mutation():
+    """CLN-10: behavioral probe — extract the writability-test line, point it
+    at a temp file holding a NON-ZERO value, run it, assert the value is
+    unchanged. Pre-fix (`echo 0 >`) overwrites the value → FAIL."""
+    section("CLN-10: entrypoint probe is non-mutating")
+    import subprocess
+
+    content = (REPO / "entrypoint.sh").read_text()
+    line = next(
+        l for l in content.splitlines() if "log_martians" in l and l.startswith("if !")
+    )
+    cond = line[len("if ! ") :].rstrip()
+    if cond.endswith("; then"):
+        cond = cond[: -len("; then")]
+    with tempfile.TemporaryDirectory() as td:
+        fake = os.path.join(td, "log_martians")
+        with open(fake, "w") as f:
+            f.write("1\n")
+        probe = cond.replace("/proc/sys/net/ipv4/conf/all/log_martians", fake)
+        subprocess.run(["bash", "-c", probe], capture_output=True, text=True)
+        with open(fake) as f:
+            val = f.read().strip()
+        check("sysctl value unchanged by writability probe", val == "1")
+
+
 async def main() -> int:
     if await port_open():
         print(
@@ -1130,6 +1355,14 @@ async def main() -> int:
         await test_teardown_consistency(flag)
         await test_shutdown(flag)
         await test_arg_required(flag)
+        # P2 discrimination tests
+        await test_link_gate_deadline_per_probe(flag)
+        test_redaction_config_env_names()
+        test_redaction_cache()
+        await test_usage_classification()
+        test_procmanager_usage_exemption()
+        test_bash_n_scripts()
+        test_entrypoint_no_mutation()
     finally:
         if os.path.exists(flag):
             os.remove(flag)

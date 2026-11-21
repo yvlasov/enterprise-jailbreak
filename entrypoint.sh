@@ -29,7 +29,7 @@ PROXY_ALLOW_CIDR="${PROXY_ALLOW_CIDR:-127.0.0.1/32}"
 # /proc/sys read-only, so the tunnel establishes, the device is created, and the
 # client then tears it all down with "Read-only file system (os error 30)" —
 # which looks like a gateway or network fault, not a container permission.
-if ! (echo 0 > /proc/sys/net/ipv4/conf/all/log_martians) 2>/dev/null; then
+if ! (_v=$(cat /proc/sys/net/ipv4/conf/all/log_martians 2>/dev/null) && echo "$_v" > /proc/sys/net/ipv4/conf/all/log_martians 2>/dev/null); then
     echo "WARNING: /proc/sys is read-only — the VPN client will fail to configure" >&2
     echo "         its tunnel device and the connection will drop after auth." >&2
     echo "         Add to the service:  security_opt: [\"systempaths=unconfined\"]" >&2

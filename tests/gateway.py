@@ -124,6 +124,26 @@ def test_classify():
     check("pure debug noise still filtered", is_noise("DEBUG handshake started"))
 
 
+def test_usage_classification():
+    """CLN-07: [usage] marker classified and recognised as a valid class."""
+    section("CLN-07: [usage] classification")
+    from gateway import CLASS_USAGE
+
+    check(
+        "[usage] marker classified",
+        classify_start_output("ERROR: [usage] password not set") == CLASS_USAGE,
+    )
+    check(
+        "[usage] with Forti-style text classified",
+        classify_start_output("ERROR: [usage] FORTI_VPN_PASSWORD is not set")
+        == CLASS_USAGE,
+    )
+    check(
+        "[usage] survives noise filter",
+        not is_noise("DEBUG ERROR: [usage] something"),
+    )
+
+
 def test_pacing(tmp: str):
     section("dial spacing (the 4/min cap)")
     b = make_budget(tmp)
@@ -241,6 +261,7 @@ def main() -> int:
     }
     try:
         test_classify()
+        test_usage_classification()
         test_pacing(paths["pacing"])
         test_backoff(paths["backoff"])
         test_ipc_pacing(paths["ipc"])
