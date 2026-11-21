@@ -9,7 +9,7 @@ import re
 from collections import deque
 from dataclasses import dataclass
 from enum import Enum
-from typing import Callable, Iterable, Optional
+from typing import Callable, Iterable, Optional, TypedDict, cast
 
 from config import AppConfig, ProcConfig, ProxyConfig
 from gateway import (
@@ -17,6 +17,7 @@ from gateway import (
     CLASS_LINK,
     CLASS_USAGE,
     GatewayBudget,
+    GatewaySnapshotDict,
     classify_start_output,
 )
 
@@ -54,6 +55,60 @@ _SECRET_ENV_VARS = (
     "CHECKPOINT_VPN_TOTP_SECRET",
     "FORTI_VPN_PASSWORD",
 )
+
+# ── response TypedDicts ────────────────────────────────────────────────────────
+
+
+class ActionLogDict(TypedDict):
+    action: str
+    timestamp: float
+    result: Optional[dict]
+
+
+class ProxyStatusDict(TypedDict):
+    name: str
+    state: str
+    listening: bool
+    listen: Optional[int]
+    uptime: Optional[float]
+    restarts: int
+    detached: bool
+    last_error: Optional[str]
+    log: list[str]
+
+
+class LinkProbeDict(TypedDict):
+    command: str
+    ok: Optional[bool]
+    output: Optional[str]
+
+
+# ── command-result return-code constants ───────────────────────────────────────
+
+RC_GATEWAY_COOLDOWN = 75
+RC_OTP_REUSED = 76
+RC_TIMEOUT = -1
+
+
+def rc_to_http(rc: int, output: str, retry_after: float = 0.0) -> tuple[int, dict]:
+    """Single refusal channel (FEA-02): gateway-budget rc 75/76 become HTTP 429
+    with the same detail shape as the API pre-check; everything else stays a
+    normal 200 (ok:false when rc != 0). Lives here so it is testable without
+    importing the FastAPI app."""
+    if rc in (RC_GATEWAY_COOLDOWN, RC_OTP_REUSED):
+        return 429, {
+            "detail": {
+                "reason": "gateway_refused",
+                # Cooldown is a timer; OTP reuse means "wait for the next code".
+                "retry_after": (
+                    int(retry_after) + 1 if rc == RC_GATEWAY_COOLDOWN else None
+                ),
+                "message": output,
+            }
+        }
+    if rc == 0:
+        return 200, {"ok": True, "returncode": 0, "output": output}
+    return 200, {"ok": False, "returncode": rc, "output": output}
 
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -165,9 +220,10 @@ class ManagerStatus:
     last_health_check: Optional[float]
     last_health_ok: bool
     consecutive_failures: int
-    action_logs: dict
-    proxies: list[dict]
-    link_probes: list[dict]
+    proxies_down: bool
+    action_logs: dict[str, ActionLogDict]
+    proxies: list[ProxyStatusDict]
+    link_probes: list[LinkProbeDict]
     auto_restarts: int
 
 
@@ -294,7 +350,7 @@ async def _run_command(
         stdout = "".join(stdout_lines)
         stderr = "".join(stderr_lines)
         combined = "\n".join(x for x in (stdout.strip(), stderr.strip(), msg) if x)
-        return CommandResult(-1, stdout, stderr + msg, combined), None
+        return CommandResult(RC_TIMEOUT, stdout, stderr + msg, combined), None
 
     stdout = "".join(stdout_lines)
     stderr = "".join(stderr_lines)
@@ -408,7 +464,7 @@ class ProxyRunner:
         self._probe_at = 0.0
         return await self.start()
 
-    def status(self) -> dict:
+    def status(self) -> ProxyStatusDict:
         return {
             "name": self.cfg.name,
             "state": self.state.value,
@@ -508,7 +564,7 @@ class ProxyRunner:
             return True
         return self._group_alive()
 
-    async def _wait_ready(self, proc) -> bool:
+    async def _wait_ready(self, proc: asyncio.subprocess.Process) -> bool:
         if not self.cfg.listen:
             await asyncio.sleep(0.5)
             if proc.returncode is not None:
@@ -529,7 +585,7 @@ class ProxyRunner:
         )
         return False
 
-    async def _watch_exit(self, proc):
+    async def _watch_exit(self, proc: asyncio.subprocess.Process):
         try:
             rc = await proc.wait()
         except asyncio.CancelledError:
@@ -671,7 +727,7 @@ class ProxyGroup:
         for r in self.runners:
             await r.stop()
 
-    def status(self) -> list[dict]:
+    def status(self) -> list[ProxyStatusDict]:
         return [r.status() for r in self.runners]
 
     def get(self, name: str) -> Optional[ProxyRunner]:
@@ -711,10 +767,12 @@ class ProcManager:
         self._running_proc: Optional[asyncio.subprocess.Process] = None
         self._proc_drain: Optional[asyncio.Task] = None
         self._proc_tail: deque[str] = deque(maxlen=500)
-        self._link_probes: list[dict] = []
+        self._link_probes: list[LinkProbeDict] = []
         self._auto_restarts = 0
         self._auto_task: Optional[asyncio.Task] = None
         self._ttl_task: Optional[asyncio.Task] = None
+        # When the 2-miss proxy-stop fired and proxies haven't recovered.
+        self._proxies_down: bool = False
         # Gateway contact budget — enforced state, because the corporate
         # gateway rate-limits dial attempts and a restart must not wipe the
         # cooldown. None when GATEWAY_STATE_FILE is unset (forti, stubs).
@@ -928,6 +986,7 @@ class ProcManager:
             self._set_state(State.STOPPING)
             self._cancel_health_task()
             self._cancel_auto_restart()
+            self._proxies_down = False
 
         result = await self._teardown(log=True, zero_counters=True)
 
@@ -955,6 +1014,7 @@ class ProcManager:
             last_health_check=self._last_health_check,
             last_health_ok=self._last_health_ok,
             consecutive_failures=self._consecutive_failures,
+            proxies_down=self._proxies_down,
             action_logs={
                 k: {
                     "action": v.action,
@@ -992,7 +1052,7 @@ class ProcManager:
                 "the corporate gateway rate-limits dial attempts; "
                 "wait it out, see GET /status -> gateway"
             )
-            return CommandResult(75, "", msg, msg)
+            return CommandResult(RC_GATEWAY_COOLDOWN, "", msg, msg)
         if arg and self.gateway.arg_reused(arg):
             msg = (
                 "that code was already submitted on the previous attempt — "
@@ -1000,7 +1060,7 @@ class ProcManager:
                 "authentication failure at the gateway and feeds account "
                 "lockout. Wait for the next code."
             )
-            return CommandResult(76, "", msg, msg)
+            return CommandResult(RC_OTP_REUSED, "", msg, msg)
         return None
 
     def _record_dial_failure(self, result: CommandResult):
@@ -1141,6 +1201,7 @@ class ProcManager:
         self._started_at = time.time()
         self._consecutive_failures = 0
         self._auto_restarts = 0
+        self._proxies_down = False
         self._cancel_health_task()
         self._health_task = asyncio.create_task(self._health_loop())
 
@@ -1165,6 +1226,7 @@ class ProcManager:
             return
         self._cancel_health_task()
         self._cancel_auto_restart()
+        self._proxies_down = False
         if self._ttl_task and not self._ttl_task.done():
             self._ttl_task.cancel()
         await self.proxies.stop_all()
@@ -1274,6 +1336,7 @@ class ProcManager:
                     async with self._lock:
                         self._last_health_ok = True
                         self._consecutive_failures = 0
+                        self._proxies_down = False
                     if recovered:
                         # Health came back: reload DNS, then bring the proxies
                         # up again. They were stopped on the second consecutive miss.
@@ -1300,6 +1363,7 @@ class ProcManager:
                     logger.info(
                         "health failing twice — stopping proxies until it recovers"
                     )
+                    self._proxies_down = True
                     self._live_append(
                         "[health] failing — proxies stopped until it recovers\n"
                     )

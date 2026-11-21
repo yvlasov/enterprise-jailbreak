@@ -23,15 +23,10 @@
     --sans:      'Inter', sans-serif;
 
     --green:     #22c55e;
-    --green-dim: #166534;
     --amber:     #f59e0b;
-    --amber-dim: #78350f;
     --red:       #ef4444;
-    --red-dim:   #7f1d1d;
     --blue:      #3b82f6;
-    --blue-dim:  #1e3a5f;
     --gray:      #6b6b7e;
-    --gray-dim:  #1f1f26;
 
     --radius:    12px;
     --radius-sm: 7px;
@@ -565,11 +560,24 @@
       <div class="metric-label">Health</div>
       <div class="metric-value muted" id="metHealth">—</div>
     </div>
+    <div class="metric">
+      <div class="metric-label">Failures</div>
+      <div class="metric-value muted" id="metFailures">—</div>
+    </div>
+  </div>
+
+  <div id="proxiesDownNote" style="display:none; padding: 8px 24px; font-size: 11.5px; color: var(--amber); border-bottom: 1px solid var(--border);">
+    ⚠ proxies stopped — health missed twice; tunnel still RUNNING
   </div>
 
   <div class="proxies" id="proxyStrip" style="display:none">
     <span class="proxies-label">proxies</span>
     <span id="proxyPills"></span>
+  </div>
+
+  <div id="linkProbesSection" style="display:none; padding: 10px 24px; border-bottom: 1px solid var(--border);">
+    <div style="font-size: 10px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.08em; font-weight: 500; margin-bottom: 4px;">link probes</div>
+    <div id="linkProbesList" style="font-family: var(--mono); font-size: 11px; color: var(--text-dim); display: flex; flex-direction: column; gap: 2px;"></div>
   </div>
 
   <div class="controls">
@@ -595,6 +603,7 @@
       </button>
     </div>
     <div class="gw-note" id="gwNote"></div>
+    <div id="gwDetail" style="display:none; padding: 6px 24px; font-family: var(--mono); font-size: 10.5px; color: var(--text-muted); border-bottom: 1px solid var(--border);"></div>
   </div>
 
   <div id="liveSection" style="display:none">
@@ -738,7 +747,17 @@ function render(data) {
     hthEl.className   = 'metric-value muted';
   }
 
+  // consecutive_failures
+  const failEl = document.getElementById('metFailures');
+  failEl.textContent = data.consecutive_failures || 0;
+  failEl.className = 'metric-value ' + (data.consecutive_failures > 0 ? 'warn' : 'muted');
+
+  // proxies_down badge note
+  const pdNote = document.getElementById('proxiesDownNote');
+  pdNote.style.display = (data.proxies_down && data.state === 'RUNNING') ? 'block' : 'none';
+
   renderProxies(data.proxies || []);
+  renderLinkProbes(data.link_probes || []);
 
   // accordions
   renderLogs(data.action_logs);
@@ -750,7 +769,18 @@ function renderGateway() {
   const note = document.getElementById('gwNote');
   const btnStart = document.getElementById('btnStart');
   const btnRestart = document.getElementById('btnRestart');
-  if (!gw) { note.style.display = 'none'; return; }
+  const detail = document.getElementById('gwDetail');
+  if (!gw) { note.style.display = 'none'; detail.style.display = 'none'; return; }
+
+  // Compact detail line: fail_count, last_class, daemon_suspect, min_dial_interval
+  const parts = [];
+  if (gw.fail_count) parts.push(`fails:${gw.fail_count}`);
+  if (gw.last_class) parts.push(gw.last_class);
+  if (gw.daemon_suspect) parts.push('suspect');
+  if (gw.min_dial_interval) parts.push(`interval:${gw.min_dial_interval}s`);
+  detail.textContent = parts.length ? parts.join(' · ') : '';
+  detail.style.display = parts.length ? 'block' : 'none';
+
   const rem = Math.max(0, gw.blocked_for - (Date.now() - gwAt) / 1000);
   const blocked = rem > 0.5;
   let text = '';
@@ -795,6 +825,21 @@ function renderProxies(proxies) {
          + `${dis} onclick="restartProxy('${p.name}')">`
          + `<span class="dot"></span>${escapeHtml(p.name)}${port}${rst}</button>`;
   }).join(' ');
+}
+
+function renderLinkProbes(probes) {
+  const sec = document.getElementById('linkProbesSection');
+  const lst = document.getElementById('linkProbesList');
+  if (!probes.length) { sec.style.display = 'none'; return; }
+  sec.style.display = 'block';
+
+  lst.innerHTML = probes.map(p => {
+    let icon, cls;
+    if (p.ok === null)       { icon = '·'; cls = 'muted';  }  // not run
+    else if (p.ok)           { icon = '✓'; cls = 'ok';     }
+    else                     { icon = '✗'; cls = 'error';  }
+    return `<div><span class="metric-value ${cls}" style="display:inline;margin-right:6px">${icon}</span>${escapeHtml(p.command)}</div>`;
+  }).join('');
 }
 
 async function restartProxy(name) {
@@ -897,8 +942,6 @@ async function doAction(action) {
       gwBlocked = true;
       const d = (data && typeof data.detail === 'object') ? data.detail : {};
       toast(`gateway cooldown — next dial in ${d.retry_after || '?'}s`, 'err', 9000);
-    } else if ((data.returncode === 75 || data.returncode === 76) && data.output) {
-      toast(data.output, 'err', 9000);
     } else {
       // Neutralise no-op responses (already running / stop in progress):
       // rc 0 + ok:true would otherwise toast "start ✓" / "stop ✓".

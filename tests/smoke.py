@@ -1111,6 +1111,38 @@ async def test_teardown_consistency(flag: str):
     shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+async def test_proxies_down_flag(flag: str):
+    """FEA-01: proxies_down=True when 2-miss proxy-stop fires;
+    False after recovery or start/stop."""
+    section("FEA-01: proxies_down state machine")
+    m = ProcManager(base_config(flag, health_cmd="false", consecutive_failures=3))
+    await m.start()
+    check("came up RUNNING, proxies_down=False", m.status().proxies_down is False)
+
+    # Drive 2 health misses → proxies_down=True
+    await wait_for(lambda: m.status().consecutive_failures >= 2, timeout=10)
+    st = m.status()
+    check(f"proxies_down=True after 2 misses (got {st.proxies_down})", st.proxies_down)
+    check("state still RUNNING (not DEGRADED yet)", st.state == State.RUNNING)
+
+    # Recovery: fix the health command, wait for OK
+    os.environ["SMOKE_HEALTH_OK"] = "1"
+    # Re-create the manager with a working health check
+    m2 = ProcManager(base_config(flag, health_cmd="true", consecutive_failures=3))
+    await m2.start()
+    await wait_for(lambda: m2.status().consecutive_failures == 0, timeout=10)
+    check("proxies_down=False after recovery", m2.status().proxies_down is False)
+    await m2.stop()
+
+    # Start also resets proxies_down
+    m3 = ProcManager(base_config(flag, health_cmd="false", consecutive_failures=3))
+    await m3.start()
+    await wait_for(lambda: m3.status().consecutive_failures >= 2, timeout=10)
+    check("proxies_down=True after misses", m3.status().proxies_down)
+    await m3.stop()
+    check("proxies_down=False after stop", m3.status().proxies_down is False)
+
+
 # ── discrimination tests for P2 hardening group ────────────────────────────────
 
 
@@ -1288,6 +1320,32 @@ def test_procmanager_usage_exemption():
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+def test_refusal_mapping():
+    """FEA-02: one refusal channel — rc 75/76 map to HTTP 429 with the
+    pre-check's detail shape; other codes stay 200. Pre-fix: no shared
+    mapper existed (manager rc 75/76 surfaced as 200 ok:false)."""
+    section("FEA-02: single refusal channel (rc → HTTP mapping)")
+    from manager import RC_GATEWAY_COOLDOWN, RC_OTP_REUSED, rc_to_http
+
+    sc, body = rc_to_http(RC_GATEWAY_COOLDOWN, "cooldown msg", 12.4)
+    check("rc 75 → 429", sc == 429)
+    check(
+        "429 detail carries retry_after + message",
+        body["detail"]["retry_after"] == 13
+        and body["detail"]["message"] == "cooldown msg",
+    )
+    sc2, body2 = rc_to_http(RC_OTP_REUSED, "reuse msg")
+    check("rc 76 → 429", sc2 == 429)
+    check(
+        "rc 76 retry_after is None (wait for the next code, not a timer)",
+        body2["detail"]["retry_after"] is None,
+    )
+    sc3, body3 = rc_to_http(0, "ok")
+    check("rc 0 → 200 ok:true", sc3 == 200 and body3["ok"] is True)
+    sc4, body4 = rc_to_http(1, "fail")
+    check("rc 1 → 200 ok:false", sc4 == 200 and body4["ok"] is False)
+
+
 def test_bash_n_scripts():
     """CLN-10 / SEC-02 / SEC-05: bash -n passes on all edited bash scripts."""
     section("bash -n: syntax check on edited bash scripts")
@@ -1373,6 +1431,10 @@ async def main() -> int:
         await test_teardown_consistency(flag)
         await test_shutdown(flag)
         await test_arg_required(flag)
+        # FEA-01: proxies_down discrimination
+        await test_proxies_down_flag(flag)
+        # FEA-02: single refusal channel
+        test_refusal_mapping()
         # P2 discrimination tests
         await test_link_gate_deadline_per_probe(flag)
         test_redaction_config_env_names()

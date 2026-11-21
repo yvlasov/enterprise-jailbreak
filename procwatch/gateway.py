@@ -33,7 +33,7 @@ import re
 import tempfile
 import time
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Optional, TypedDict
 
 # Failure classes reported by vpn-start-checkpoint.sh as "ERROR: [class] ...".
 # Names double as the API/UI vocabulary.
@@ -50,6 +50,17 @@ CLASS_LINK = "link"  # gateway accepted the session but the tunnel never
 CLASS_CLIENT = "client"  # snxctl itself errored in an unknown way
 
 CLASS_USAGE = "usage"  # operator supplied wrong input — exempt from cooldown
+
+# ── response TypedDicts ────────────────────────────────────────────────────────
+
+
+class GatewaySnapshotDict(TypedDict):
+    blocked_for: float
+    min_dial_interval: float
+    fail_count: int
+    last_class: str
+    daemon_suspect: bool
+
 
 _CLASSES = (
     CLASS_IPC,
@@ -92,7 +103,7 @@ class BudgetConfig:
             except ValueError:
                 return default
 
-        return BudgetConfig(
+        cfg = BudgetConfig(
             min_dial_interval=num("GATEWAY_MIN_DIAL_INTERVAL", 15.0),
             cooldown_base=num("GATEWAY_COOLDOWN_BASE", 60.0),
             cooldown_max=num("GATEWAY_COOLDOWN_MAX", 900.0),
@@ -102,6 +113,38 @@ class BudgetConfig:
             ipc_cooldown=num("GATEWAY_IPC_COOLDOWN", 30.0),
             state_file=os.environ.get("GATEWAY_STATE_FILE", "").strip(),
         )
+
+        # Validate numeric ranges — non-numeric garbage keeps the default,
+        # but out-of-range values fail fast with a clear message.
+        def _check(
+            name: str,
+            value: float,
+            lo: float,
+            hi: float | None,
+            strict_lo: bool = False,
+        ) -> None:
+            if strict_lo and value <= lo:
+                raise ValueError(f"{name}: {value} must be > {lo}")
+            elif not strict_lo and value < lo:
+                raise ValueError(f"{name}: {value} is below minimum {lo}")
+            if hi is not None and value > hi:
+                raise ValueError(f"{name}: {value} exceeds maximum {hi}")
+
+        _check("GATEWAY_MIN_DIAL_INTERVAL", cfg.min_dial_interval, 0, None)
+        _check("GATEWAY_COOLDOWN_BASE", cfg.cooldown_base, 0, None, strict_lo=True)
+        if cfg.cooldown_max < cfg.cooldown_base:
+            raise ValueError(
+                f"GATEWAY_COOLDOWN_MAX ({cfg.cooldown_max}) "
+                f"must be >= GATEWAY_COOLDOWN_BASE ({cfg.cooldown_base})"
+            )
+        _check("GATEWAY_COOLDOWN_FACTOR", cfg.cooldown_factor, 1, None)
+        _check("GATEWAY_JITTER", cfg.jitter, 0, 1)
+        _check(
+            "GATEWAY_OTP_REUSE_WINDOW", cfg.otp_reuse_window, 0, None, strict_lo=True
+        )
+        _check("GATEWAY_IPC_COOLDOWN", cfg.ipc_cooldown, 0, None)
+
+        return cfg
 
 
 @dataclass
@@ -249,7 +292,7 @@ class GatewayBudget:
 
     # ── reporting ───────────────────────────────────────────────────────────
 
-    def snapshot(self, now: Optional[float] = None) -> dict:
+    def snapshot(self, now: Optional[float] = None) -> GatewaySnapshotDict:
         now = time.time() if now is None else now
         return {
             "blocked_for": round(self.blocked_seconds(now), 1),

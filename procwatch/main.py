@@ -12,7 +12,7 @@ from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 from config import load_config
-from manager import ProcManager, State
+from manager import ProcManager, State, rc_to_http
 
 logging.basicConfig(
     level=logging.INFO,
@@ -159,6 +159,11 @@ def _gateway_dial_guard() -> None:
 async def start(request: Request):
     _gateway_dial_guard()
     result = await manager.start(arg=await _parse_arg(request))
+    status_code, body = rc_to_http(
+        result.returncode, result.combined, manager.gateway_blocked()
+    )
+    if status_code == 429:
+        raise HTTPException(status_code=429, detail=body["detail"])
     return ActionResponse(
         ok=result.returncode == 0,
         returncode=result.returncode,
@@ -180,6 +185,11 @@ async def stop():
 async def restart(request: Request):
     _gateway_dial_guard()
     result = await manager.restart(arg=await _parse_arg(request))
+    status_code, body = rc_to_http(
+        result.returncode, result.combined, manager.gateway_blocked()
+    )
+    if status_code == 429:
+        raise HTTPException(status_code=429, detail=body["detail"])
     return ActionResponse(
         ok=result.returncode == 0,
         returncode=result.returncode,

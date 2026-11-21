@@ -25,6 +25,24 @@ Backlog audit fixes (working tree → committed; no image tag yet):
 - Docs: docker-run flags, cooldown/degrade/gateway-contact truth (DOC-01..04,
   DOC-06..15); site-specific identifiers scrubbed — the health target is now
   required with a clear error (DOC-05).
+- P3 API/UI shape:
+  - FEA-01: `proxies_down` field on `/status` — true when the 2-miss proxy
+    stop fired and proxies haven't recovered; surfaced in the UI as a
+    badge note on the RUNNING state.
+  - FEA-02: ONE refusal channel — rc 75 (cooldown) and rc 76 (OTP reuse)
+    both map to HTTP 429 via a shared helper; UI handles 429 once; README
+    documents the rc constants.
+  - FEA-04: TypedDicts for internal status payloads
+    (`ActionLogDict`, `ProxyStatusDict`, `LinkProbeDict`,
+    `GatewaySnapshotDict`); `asyncio.subprocess.Process` annotated on
+    `_wait_ready`/`_watch_exit`.
+  - FEA-06: `BudgetConfig.from_env` validates numeric ranges — non-numeric
+    garbage keeps the default; out-of-range values raise `ValueError`
+    naming the var and valid range.
+  - FEA-11: UI renders `link_probes` (command + ok tri-state),
+    `consecutive_failures` metric, `proxies_down` badge note, and a
+    compact gateway detail line (fail_count, last_class, daemon_suspect,
+    min_dial_interval); dead CSS vars removed.
 
 ## v0.9.7 — health "flaps" were CONGESTION, not reconnects: tolerate both
 

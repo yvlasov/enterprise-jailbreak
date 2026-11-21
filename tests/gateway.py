@@ -239,6 +239,73 @@ def test_env_toggle():
     os.environ.pop("GATEWAY_MIN_DIAL_INTERVAL", None)
 
 
+def test_range_validation(tmp: str):
+    """FEA-06: BudgetConfig.from_env validates numeric ranges.
+    Non-numeric garbage keeps the default; out-of-range values raise ValueError."""
+    section("FEA-06: BudgetConfig range validation")
+    os.environ.pop("GATEWAY_STATE_FILE", None)
+
+    # --- boundary values accepted ---
+    os.environ["GATEWAY_MIN_DIAL_INTERVAL"] = "0"
+    os.environ["GATEWAY_COOLDOWN_BASE"] = "0.01"
+    os.environ["GATEWAY_COOLDOWN_MAX"] = "100"
+    os.environ["GATEWAY_COOLDOWN_FACTOR"] = "1"
+    os.environ["GATEWAY_JITTER"] = "0"
+    os.environ["GATEWAY_OTP_REUSE_WINDOW"] = "0.01"
+    os.environ["GATEWAY_IPC_COOLDOWN"] = "0"
+    try:
+        c = BudgetConfig.from_env()
+        check("boundary: min_dial_interval=0 accepted", c.min_dial_interval == 0)
+        check("boundary: cooldown_base>0 accepted", c.cooldown_base > 0)
+        check(
+            "boundary: cooldown_max>=cooldown_base", c.cooldown_max >= c.cooldown_base
+        )
+        check("boundary: cooldown_factor=1 accepted", c.cooldown_factor == 1)
+        check("boundary: jitter=0 accepted", c.jitter == 0)
+        check("boundary: otp_reuse_window>0 accepted", c.otp_reuse_window > 0)
+        check("boundary: ipc_cooldown=0 accepted", c.ipc_cooldown == 0)
+    finally:
+        for k in (
+            "GATEWAY_MIN_DIAL_INTERVAL",
+            "GATEWAY_COOLDOWN_BASE",
+            "GATEWAY_COOLDOWN_MAX",
+            "GATEWAY_COOLDOWN_FACTOR",
+            "GATEWAY_JITTER",
+            "GATEWAY_OTP_REUSE_WINDOW",
+            "GATEWAY_IPC_COOLDOWN",
+        ):
+            os.environ.pop(k, None)
+
+    # --- out-of-range values raise ValueError ---
+    tests = [
+        ("GATEWAY_MIN_DIAL_INTERVAL", "-1", "below minimum 0"),
+        ("GATEWAY_COOLDOWN_BASE", "0", "must be > 0"),
+        ("GATEWAY_COOLDOWN_MAX", "10", "must be >= GATEWAY_COOLDOWN_BASE"),
+        ("GATEWAY_COOLDOWN_FACTOR", "0.5", "below minimum 1"),
+        ("GATEWAY_JITTER", "-0.1", "below minimum 0"),
+        ("GATEWAY_JITTER", "1.5", "exceeds maximum 1"),
+        ("GATEWAY_OTP_REUSE_WINDOW", "0", "must be > 0"),
+        ("GATEWAY_IPC_COOLDOWN", "-1", "below minimum 0"),
+    ]
+    for var, val, msg_hint in tests:
+        os.environ[var] = val
+        try:
+            BudgetConfig.from_env()
+            check(f"{var}={val}: ValueError raised", False)
+        except ValueError as e:
+            check(f"{var}={val}: ValueError ({msg_hint})", msg_hint in str(e))
+        except Exception as e:
+            check(f"{var}={val}: ValueError, not {type(e).__name__}", False)
+        finally:
+            os.environ.pop(var, None)
+
+    # --- garbage still defaults (no ValueError) ---
+    os.environ["GATEWAY_MIN_DIAL_INTERVAL"] = "not-a-number"
+    c = BudgetConfig.from_env()
+    check("garbage keeps default (no crash)", c.min_dial_interval == 15.0)
+    os.environ.pop("GATEWAY_MIN_DIAL_INTERVAL", None)
+
+
 def main() -> int:
     tmpdir = tempfile.mkdtemp(prefix="gwtest.")
     paths = {
@@ -254,6 +321,7 @@ def main() -> int:
         test_persistence(paths["persist"])
         test_otp_guard(paths["otp"])
         test_env_toggle()
+        test_range_validation(paths["persist"])
     finally:
         for p in paths.values():
             try:

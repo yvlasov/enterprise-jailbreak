@@ -62,7 +62,7 @@ Consequences for how this image behaves:
   `POST /start` inside the cooldown is refused with HTTP 429 and the UI shows
   a countdown.
 - **A single OTP answers a single challenge.** Resubmitting the same code
-  inside its validity window is refused locally (429-style `rc 76`) before it
+  inside its validity window is refused locally (HTTP 429, manager rc 76) before it
   can become a failed authentication against the account.
 - **No automatic pre-flight probes.** No reachability check runs before
   a dial; the only gateway contact is the single connection you asked for
@@ -428,10 +428,10 @@ Web UI and API at `http://localhost:8080`.
 
 | Method | Path | Success | Error codes | Notes |
 |---|---|---|---|---|
-| POST | `/start` | `200 ok` | `400` (bad JSON), `429` (gateway cooldown), `rc 75` (cooldown), `rc 76` (OTP reuse) | Accepts bare token, form-urlencoded, or JSON `{"arg": "..."}` |
+| POST | `/start` | `200 ok` | `400` (bad JSON), `429` (gateway_refused — rc 75 cooldown / rc 76 OTP reuse) | Accepts bare token, form-urlencoded, or JSON `{"arg": "..."}` |
 | POST | `/stop` | `200 ok` | — | Stops proxies, runs stop command, kills client |
-| POST | `/restart` | `200 ok` | `429` (gateway cooldown), `rc 75`, `rc 76` | Stop then start |
-| GET | `/status` | `200` JSON | — | Fields: `state`, `uptime`, `ttl_remaining`, `last_health_check_ago`, `last_health_ok`, `consecutive_failures`, `action_logs`, `proxies[]`, `link_probes[]`, `auto_restarts`, `arg_required`, `gateway` |
+| POST | `/restart` | `200 ok` | `429` (gateway_refused — rc 75 / rc 76) | Stop then start |
+| GET | `/status` | `200` JSON | — | Fields: `state`, `uptime`, `ttl_remaining`, `last_health_check_ago`, `last_health_ok`, `consecutive_failures`, `proxies_down`, `action_logs`, `proxies[]`, `link_probes[]`, `auto_restarts`, `arg_required`, `gateway` |
 | GET | `/health` | `200` JSON | `503` | Readiness: RUNNING + both proxies listening |
 | GET | `/alive` | `200` JSON | — | Liveness: ProcWatch is serving |
 | GET | `/proxies` | `200` JSON | — | Proxy state, restarts, last error |
