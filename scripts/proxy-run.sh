@@ -24,7 +24,7 @@ DELAY="${PROXY_RETRY_DELAY:-5}"
 # the hard backstop.
 CPID=""
 fwd() {
-    [ -n "$CPID" ] && kill -TERM "$CPID" 2>/dev/null
+    [ -n "$CPID" ] && { kill -TERM "$CPID" 2>/dev/null; wait "$CPID" 2>/dev/null; }
     echo "[$NAME] supervisor stopping"
     exit 0
 }
@@ -40,5 +40,5 @@ while true; do
     rc=$?
     CPID=""
     echo "[$NAME] exited rc=$rc — restarting in ${DELAY}s"
-    sleep "$DELAY"
+    sleep "$DELAY" & wait $!
 done

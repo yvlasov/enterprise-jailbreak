@@ -803,6 +803,76 @@ async def test_start_during_stop(flag: str):
             os.remove(p)
 
 
+async def test_shutdown(flag: str):
+    """BUG-24: shutdown() cancels health/auto/TTL tasks, stops proxies,
+    kills the running client, and sets STOPPED.  Pre-fix: no shutdown
+    method exists → FAIL.  Post-fix: all assertions pass."""
+    section("shutdown() cancels tasks, stops proxies, kills client")
+    m = ProcManager(base_config(flag))
+    await m.start()
+    check("came up RUNNING", m.status().state == State.RUNNING)
+    check(
+        "health task is running",
+        m._health_task is not None and not m._health_task.done(),
+    )
+    check("proxy RUNNING", m.proxies.get("stub-proxy").state == ProxyState.RUNNING)
+
+    # Call shutdown
+    await m.shutdown()
+
+    st = m.status()
+    check("state STOPPED after shutdown", st.state == State.STOPPED)
+    check(
+        "health task cancelled/done",
+        m._health_task is not None and m._health_task.done(),
+    )
+    check("proxy STOPPED", st.proxies[0]["state"] == ProxyState.STOPPED)
+    check("no running client handle", m._running_proc is None)
+    # Idempotent: second call is a no-op
+    await m.shutdown()
+    check("shutdown is idempotent (second call OK)", m.status().state == State.STOPPED)
+
+
+async def test_arg_required(flag: str):
+    """CFG-07: arg_required enforced in ProcManager.start(), not just UI.
+    Pre-fix: start dials without arg → FAIL.  Post-fix: rc 2, no state churn."""
+    section("arg_required enforced in start() — no dial without arg or TOTP")
+    # Case 1: arg_required=True, no arg, no TOTP seed → rc 2, state stays STOPPED
+    cfg = base_config(flag)
+    cfg.proc.start.arg_required = True
+    m1 = ProcManager(cfg)
+    r1 = await m1.start(None)
+    check(
+        f"rc 2 when arg required but missing (got {r1.returncode})", r1.returncode == 2
+    )
+    check("message says argument required", "argument required" in r1.combined)
+    check("state stays STOPPED (no churn)", m1.status().state == State.STOPPED)
+    check(
+        "no gateway budget touched (no dial)",
+        m1.gateway is None or m1.gateway.last_dial_at == 0.0,
+    )
+
+    # Case 2: arg_required=True, explicit arg provided → proceeds normally
+    m2 = ProcManager(cfg)
+    r2 = await m2.start(arg="123456")
+    check("explicit arg proceeds (rc 0)", r2.returncode == 0)
+    check("state RUNNING", m2.status().state == State.RUNNING)
+    await m2.stop()
+
+    # Case 3: arg_required=True, TOTP seed set, no explicit arg → proceeds
+    os.environ["SMOKE_TOTP2"] = "JBSWY3DPEHPK3PXP"
+    cfg3 = base_config(flag)
+    cfg3.proc.start.arg_required = True
+    cfg3.proc.start.arg_env = "SMOKE_ARG2"
+    cfg3.proc.start.totp_secret_env = "SMOKE_TOTP2"
+    m3 = ProcManager(cfg3)
+    r3 = await m3.start(None)
+    check("TOTP seed proceeds without explicit arg (rc 0)", r3.returncode == 0)
+    check("state RUNNING with TOTP", m3.status().state == State.RUNNING)
+    await m3.stop()
+    del os.environ["SMOKE_TOTP2"]
+
+
 async def test_escaped_proxy():
     """BUG-17: a FAILED proxy whose daemon escaped every kill must not be
     re-spawned over the old listener. Pre-fix: _spawn overwrites handles,
@@ -1058,6 +1128,8 @@ async def main() -> int:
         await test_failed_dial_teardown(flag)
         await test_link_failure_logs(flag)
         await test_teardown_consistency(flag)
+        await test_shutdown(flag)
+        await test_arg_required(flag)
     finally:
         if os.path.exists(flag):
             os.remove(flag)

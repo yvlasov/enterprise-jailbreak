@@ -751,6 +751,16 @@ class ProcManager:
                 if self._state == State.STOPPING:
                     return CommandResult(0, "", "stop in progress", "stop in progress")
                 return CommandResult(0, "", "already running", "already running")
+            # CFG-07: enforce arg_required before budget or state churn.
+            # Pure check — no TOTP generation, no gateway budget, no state.
+            if (
+                self.cfg.start.arg_required
+                and not arg
+                and not self.cfg.start.totp_secret_env
+            ):
+                return CommandResult(
+                    2, "", "argument required (OTP)", "argument required (OTP)"
+                )
             # Budget before state: a blocked dial must not churn RESETTING and
             # must not consume the attempt the cooldown is protecting.
             blocked = self._gateway_block(arg)
@@ -1101,6 +1111,21 @@ class ProcManager:
 
     def _clear_ttl_task(self, _task: asyncio.Task) -> None:
         self._ttl_task = None
+
+    async def shutdown(self) -> None:
+        """Idempotent shutdown: cancel background tasks, stop proxies, kill
+        the running VPN client, and set STOPPED.  Does NOT run the stop
+        command — the Docker 10 s grace is preserved; killing locally is the
+        deterministic path."""
+        if self._state == State.STOPPED:
+            return
+        self._cancel_health_task()
+        self._cancel_auto_restart()
+        if self._ttl_task and not self._ttl_task.done():
+            self._ttl_task.cancel()
+        await self.proxies.stop_all()
+        await self._kill_running_proc()
+        self._set_state(State.STOPPED)
 
     def _log_action(self, action: str, result: CommandResult):
         self._action_logs[action] = ActionLog(

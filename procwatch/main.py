@@ -28,9 +28,8 @@ manager = ProcManager(cfg)
 async def lifespan(app: FastAPI):
     logger.info("ProcWatch starting — proc: %s", cfg.proc.name)
     yield
-    logger.info("ProcWatch shutting down — stopping proxies")
-    # They run in their own sessions, so nothing else will signal them.
-    await manager.proxies.stop_all()
+    logger.info("ProcWatch shutting down")
+    await manager.shutdown()
 
 
 app = FastAPI(title="ProcWatch", lifespan=lifespan)
