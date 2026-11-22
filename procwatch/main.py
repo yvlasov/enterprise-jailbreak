@@ -20,6 +20,34 @@ logging.basicConfig(
 )
 logger = logging.getLogger("procwatch")
 
+# ── mtime-aware file cache (FEA-15) ──────────────────────────────────────────
+
+_file_cache: dict[str, tuple[float, str]] = {}
+
+
+def _file_cache_read(path: str) -> tuple[bool, str]:
+    """Return (hit, content) using mtime as cache key.
+
+    Files are bind-mountable (e.g. /config/proxy.pac, templates/index.html);
+    when the mount changes the mtime, the cache is invalidated.  A 404 is
+    returned when the path does not exist — the cache never stores a miss.
+    """
+    try:
+        mtime = os.stat(path).st_mtime
+    except OSError:
+        return False, ""
+    cached = _file_cache.get(path)
+    if cached is not None and cached[0] == mtime:
+        return True, cached[1]
+    try:
+        with open(path) as f:
+            content = f.read()
+    except OSError:
+        return False, ""
+    _file_cache[path] = (mtime, content)
+    return True, content
+
+
 cfg = load_config()
 manager = ProcManager(cfg)
 
@@ -122,9 +150,7 @@ def _build_status() -> StatusResponse:
         state=st.state.value,
         uptime=round(st.uptime, 1) if st.uptime is not None else None,
         uptime_human=uptime_human,
-        ttl_remaining=round(st.ttl_remaining, 1)
-        if st.ttl_remaining is not None
-        else None,
+        ttl_remaining=round(st.ttl_remaining, 1) if st.ttl_remaining is not None else None,
         last_health_check_ago=last_ago,
         last_health_ok=st.last_health_ok,
         consecutive_failures=st.consecutive_failures,
@@ -159,9 +185,7 @@ def _gateway_dial_guard() -> None:
 async def start(request: Request):
     _gateway_dial_guard()
     result = await manager.start(arg=await _parse_arg(request))
-    status_code, body = rc_to_http(
-        result.returncode, result.combined, manager.gateway_blocked()
-    )
+    status_code, body = rc_to_http(result.returncode, result.combined, manager.gateway_blocked())
     if status_code == 429:
         raise HTTPException(status_code=429, detail=body["detail"])
     return ActionResponse(
@@ -185,9 +209,7 @@ async def stop():
 async def restart(request: Request):
     _gateway_dial_guard()
     result = await manager.restart(arg=await _parse_arg(request))
-    status_code, body = rc_to_http(
-        result.returncode, result.combined, manager.gateway_blocked()
-    )
+    status_code, body = rc_to_http(result.returncode, result.combined, manager.gateway_blocked())
     if status_code == 429:
         raise HTTPException(status_code=429, detail=body["detail"])
     return ActionResponse(
@@ -241,9 +263,7 @@ async def restart_proxy(name: str):
             detail=f"no such proxy: {name} (have {manager.proxies.names()})",
         )
     if manager.status().state != State.RUNNING:
-        raise HTTPException(
-            status_code=409, detail="proxies only run while the VPN is RUNNING"
-        )
+        raise HTTPException(status_code=409, detail="proxies only run while the VPN is RUNNING")
     ok = await runner.restart()
     st = runner.status()
     if not ok:
@@ -278,15 +298,14 @@ async def proxy_pac():
     pac_path = "/config/proxy.pac"
     if not os.path.isfile(pac_path):
         raise HTTPException(status_code=404, detail="proxy.pac not found")
-    with open(pac_path) as f:
-        content = f.read()
+    hit, content = _file_cache_read(pac_path)
     return Response(content=content, media_type="application/x-ns-proxy-autoconfig")
 
 
 @app.get("/", response_class=HTMLResponse)
 async def ui():
-    with open("templates/index.html") as f:
-        return f.read()
+    hit, content = _file_cache_read("templates/index.html")
+    return content
 
 
 if __name__ == "__main__":

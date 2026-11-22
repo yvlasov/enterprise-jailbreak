@@ -10,6 +10,7 @@ from collections import deque
 from dataclasses import dataclass
 from enum import Enum
 from typing import Callable, Iterable, Optional, TypedDict
+from weakref import WeakSet
 
 from config import AppConfig, ProcConfig, ProxyConfig
 from gateway import (
@@ -98,9 +99,7 @@ def rc_to_http(rc: int, output: str, retry_after: float = 0.0) -> tuple[int, dic
             "detail": {
                 "reason": "gateway_refused",
                 # Cooldown is a timer; OTP reuse means "wait for the next code".
-                "retry_after": (
-                    int(retry_after) + 1 if rc == RC_GATEWAY_COOLDOWN else None
-                ),
+                "retry_after": (int(retry_after) + 1 if rc == RC_GATEWAY_COOLDOWN else None),
                 "message": output,
             }
         }
@@ -314,9 +313,7 @@ async def _run_command(
     stdout_lines: list[str] = []
     stderr_lines: list[str] = []
 
-    async def read_stream(
-        stream: asyncio.StreamReader, dest: list[str], prefix: str = ""
-    ):
+    async def read_stream(stream: asyncio.StreamReader, dest: list[str], prefix: str = ""):
         async for raw in stream:
             line = redact(raw.decode(errors="replace"))
             if is_noise(line):
@@ -373,9 +370,7 @@ class ProxyRunner:
     device requires a restart, not a reconnect.
     """
 
-    def __init__(
-        self, cfg: ProxyConfig, on_line: Optional[Callable[[str], None]] = None
-    ):
+    def __init__(self, cfg: ProxyConfig, on_line: Optional[Callable[[str], None]] = None):
         self.cfg = cfg
         self.state = ProxyState.STOPPED
         self.last_error: Optional[str] = None
@@ -404,10 +399,7 @@ class ProxyRunner:
         # spawning over a running daemon ORPHANS it beyond any tracking,
         # and the port outlives every later kill because the handle moved
         # to the new generation. Never re-spawn over a live group.
-        if (
-            self.state in (ProxyState.RUNNING, ProxyState.STARTING)
-            and self._group_alive()
-        ):
+        if self.state in (ProxyState.RUNNING, ProxyState.STARTING) and self._group_alive():
             logger.info("proxy %s: start while already running — no-op", self.cfg.name)
             return True
         # BUG-17: a FAILED proxy whose daemon escaped every kill must not be
@@ -468,9 +460,7 @@ class ProxyRunner:
             "state": self.state.value,
             "listening": self._probe_ok,
             "listen": self.cfg.listen,
-            "uptime": round(time.time() - self.started_at, 1)
-            if self.started_at
-            else None,
+            "uptime": round(time.time() - self.started_at, 1) if self.started_at else None,
             "restarts": self.restarts,
             "detached": self._detached,
             "last_error": self.last_error,
@@ -640,9 +630,7 @@ class ProxyRunner:
         while time.monotonic() < deadline and await self._still_serving():
             await asyncio.sleep(0.25)
         if await self._still_serving():
-            logger.warning(
-                "proxy %s: still serving after SIGTERM — SIGKILL group", self.cfg.name
-            )
+            logger.warning("proxy %s: still serving after SIGTERM — SIGKILL group", self.cfg.name)
             self._signal_group(pgid, signal.SIGKILL)
             deadline = time.monotonic() + 3
             while time.monotonic() < deadline and await self._still_serving():
@@ -653,9 +641,7 @@ class ProxyRunner:
             # daemon that re-parented out of our session (dante does both).
             # This container is single-purpose, so a name sweep can hit only
             # this proxy and its supervisor wrapper.
-            logger.warning(
-                "proxy %s: group kill missed — sweeping by process name", self.cfg.name
-            )
+            logger.warning("proxy %s: group kill missed — sweeping by process name", self.cfg.name)
             await self._pkill_daemon()
             deadline = time.monotonic() + 3
             while time.monotonic() < deadline and await self._still_serving():
@@ -709,9 +695,7 @@ class ProxyRunner:
 
 
 class ProxyGroup:
-    def __init__(
-        self, cfgs: list[ProxyConfig], on_line: Optional[Callable[[str], None]] = None
-    ):
+    def __init__(self, cfgs: list[ProxyConfig], on_line: Optional[Callable[[str], None]] = None):
         self.runners = [ProxyRunner(c, on_line) for c in cfgs]
 
     async def start_all(self) -> list[str]:
@@ -752,7 +736,13 @@ class ProxyGroup:
 
 
 class ProcManager:
+    # Module-level weakref registry so a crash-leak cleanup can find live
+    # instances (Part 3: harness leak fix).  WeakSet ensures the registry
+    # does not prevent garbage-collection of managers that the user dropped.
+    _instances: WeakSet["ProcManager"] = WeakSet()
+
     def __init__(self, cfg: AppConfig):
+        ProcManager._instances.add(self)
         self.cfg: ProcConfig = cfg.proc
         self._state = State.STOPPED
         self._started_at: Optional[float] = None
@@ -761,6 +751,9 @@ class ProcManager:
         self._consecutive_failures: int = 0
         self._health_task: Optional[asyncio.Task] = None
         self._action_logs: dict[str, ActionLog] = {}
+        # Guards start/stop state transitions (RESETTING, STARTING, STOPPING,
+        # etc.).  Snapshot reads elsewhere (status(), gateway_blocked()) are
+        # deliberately lock-free — single event loop, tolerant reads.
         self._lock = asyncio.Lock()
         self._running_proc: Optional[asyncio.subprocess.Process] = None
         self._proc_drain: Optional[asyncio.Task] = None
@@ -790,9 +783,7 @@ class ProcManager:
         self.proxies = ProxyGroup(cfg.proxies)
         # Register configurable secret env-var names so their values are
         # also redacted from command output (SEC-06).
-        redact.register_env_names(
-            [cfg.proc.start.arg_env, cfg.proc.start.totp_secret_env]
-        )
+        redact.register_env_names([cfg.proc.start.arg_env, cfg.proc.start.totp_secret_env])
 
     # ── live output ──────────────────────────────────────────────────────────
 
@@ -848,14 +839,8 @@ class ProcManager:
                 return CommandResult(0, "", "already running", "already running")
             # CFG-07: enforce arg_required before budget or state churn.
             # Pure check — no TOTP generation, no gateway budget, no state.
-            if (
-                self.cfg.start.arg_required
-                and not arg
-                and not self.cfg.start.totp_secret_env
-            ):
-                return CommandResult(
-                    2, "", "argument required (OTP)", "argument required (OTP)"
-                )
+            if self.cfg.start.arg_required and not arg and not self.cfg.start.totp_secret_env:
+                return CommandResult(2, "", "argument required (OTP)", "argument required (OTP)")
             # Budget before state: a blocked dial must not churn RESETTING and
             # must not consume the attempt the cooldown is protecting.
             blocked = self._gateway_block(arg)
@@ -869,6 +854,29 @@ class ProcManager:
             return await self._start_sequence(arg)
         finally:
             self._live_finish()
+
+    async def _abort_if_stopping(
+        self, prior: Optional[CommandResult] = None
+    ) -> Optional[CommandResult]:
+        """Phase-boundary guard (FEA-12 race finding): once a concurrent stop()
+        sets STOPPING it owns the state machine — the start sequence must not
+        force RUNNING/FAILED over it. Returns an abort result (and cleans up a
+        dial/proxies that landed after stop's teardown) when stopping, else None.
+        """
+        if self._state not in (State.STOPPING, State.STOPPED):
+            return None
+        await self._kill_running_proc()
+        await self.proxies.stop_all()
+        transcript = prior.combined if prior else ""
+        abort = CommandResult(
+            1,
+            "",
+            "start aborted: stop requested",
+            (transcript + "\n[start] aborted — stop requested").strip(),
+        )
+        self._log_action("start", abort)
+        self._live_append("[start] aborted — stop requested\n")
+        return abort
 
     async def _start_sequence(self, arg: Optional[str]) -> CommandResult:
         # 1. proxies must never outlive a tunnel
@@ -890,6 +898,9 @@ class ProcManager:
                 )
 
         # 3. dial
+        abort = await self._abort_if_stopping()
+        if abort:
+            return abort
         self._set_state(State.STARTING)
         resolved = self._resolve_arg(arg)
         redact.add(resolved)
@@ -929,6 +940,9 @@ class ProcManager:
 
         if not dialed:
             self._record_dial_failure(result)
+            abort = await self._abort_if_stopping(result)
+            if abort:
+                return abort
             await self._teardown_after_failure()
             async with self._lock:
                 self._set_state(State.FAILED)
@@ -941,10 +955,16 @@ class ProcManager:
         #    a guaranteed deadlock that tears down a healthy tunnel. The
         #    hook is idempotent (write servers-file + SIGHUP); the health
         #    loop re-runs it when health turns OK again.
+        abort = await self._abort_if_stopping(result)
+        if abort:
+            return abort
         await self._on_healthy_hook()
 
         self._set_state(State.LINKING)
         if not await self._await_link_ready():
+            abort = await self._abort_if_stopping(result)
+            if abort:
+                return abort
             self._live_append("[link] probes did not pass — tunnel is not usable\n")
             self._record_failure_class(CLASS_LINK)
             await self._teardown_after_failure()
@@ -963,12 +983,18 @@ class ProcManager:
 
         # 5. bring the proxies up. DNS and proxies are driven by health
         #    from here on, not by the connect script.
+        abort = await self._abort_if_stopping(result)
+        if abort:
+            return abort
         failures = await self.proxies.start_all()
         if failures:
             msg = "; ".join(failures)
             self._live_append(f"[proxy] failed to start: {msg}\n")
             logger.error("proxy start failed: %s", msg)
 
+        abort = await self._abort_if_stopping(result)
+        if abort:
+            return abort
         async with self._lock:
             self._last_health_ok = True
             self._mark_running()
@@ -1076,13 +1102,9 @@ class ProcManager:
         self.gateway.note_failure(klass)
         rem = self.gateway.blocked_seconds()
         extra = (
-            " — next start restarts the daemon locally first"
-            if self.gateway.daemon_suspect
-            else ""
+            " — next start restarts the daemon locally first" if self.gateway.daemon_suspect else ""
         )
-        self._live_append(
-            f"[gateway] dial failed ({klass}); next dial in {rem:.0f}s{extra}\n"
-        )
+        self._live_append(f"[gateway] dial failed ({klass}); next dial in {rem:.0f}s{extra}\n")
 
     # ── internals ───────────────────────────────────────────────────────────
 
@@ -1129,9 +1151,7 @@ class ProcManager:
                 if time.monotonic() >= deadline:
                     all_ok = False
                     break
-                res, _ = await _run_command(
-                    entry["command"], timeout=self.cfg.link.probe_timeout
-                )
+                res, _ = await _run_command(entry["command"], timeout=self.cfg.link.probe_timeout)
                 entry["ok"] = res.returncode == 0
                 entry["output"] = res.combined[-200:] if res.combined else ""
                 if not entry["ok"]:
@@ -1156,9 +1176,7 @@ class ProcManager:
         await self.proxies.stop_all()
 
         if reset and self.cfg.reset:
-            result, _ = await _run_command(
-                self.cfg.reset.command, self.cfg.reset.timeout
-            )
+            result, _ = await _run_command(self.cfg.reset.command, self.cfg.reset.timeout)
             action_name = "reset"
         else:
             result, _ = await _run_command(self.cfg.stop.command, self.cfg.stop.timeout)
@@ -1232,9 +1250,7 @@ class ProcManager:
         self._set_state(State.STOPPED)
 
     def _log_action(self, action: str, result: CommandResult):
-        self._action_logs[action] = ActionLog(
-            action=action, timestamp=time.time(), result=result
-        )
+        self._action_logs[action] = ActionLog(action=action, timestamp=time.time(), result=result)
 
     async def _on_healthy_hook(self):
         """Runs pre-link after a successful dial and on health recovery.
@@ -1298,10 +1314,7 @@ class ProcManager:
             while True:
                 await asyncio.sleep(cfg.interval)
 
-                if (
-                    self._running_proc is not None
-                    and self._running_proc.returncode is not None
-                ):
+                if self._running_proc is not None and self._running_proc.returncode is not None:
                     rc = self._running_proc.returncode
                     async with self._lock:
                         await self._kill_running_proc()
@@ -1317,9 +1330,7 @@ class ProcManager:
                         self._ttl_task.add_done_callback(self._clear_ttl_task)
                         return
 
-                result, _ = await _run_command(
-                    cfg.command, timeout=max(cfg.interval - 1, 5)
-                )
+                result, _ = await _run_command(cfg.command, timeout=max(cfg.interval - 1, 5))
                 self._last_health_check = time.time()
                 self._log_action("health", result)
 
@@ -1338,9 +1349,7 @@ class ProcManager:
                     if recovered:
                         # Health came back: reload DNS, then bring the proxies
                         # up again. They were stopped on the second consecutive miss.
-                        logger.info(
-                            "health recovered — reloading DNS and restarting proxies"
-                        )
+                        logger.info("health recovered — reloading DNS and restarting proxies")
                         self._live_append(
                             "[health] recovered — reloading DNS, restarting proxies\n"
                         )
@@ -1358,13 +1367,9 @@ class ProcManager:
                     # bursts (100 KB–3.4 MB per 5 s) and blows the probe
                     # timeout while the data plane is fine. 3/3 remains the
                     # real tunnel-loss degrade with full teardown.
-                    logger.info(
-                        "health failing twice — stopping proxies until it recovers"
-                    )
+                    logger.info("health failing twice — stopping proxies until it recovers")
                     self._proxies_down = True
-                    self._live_append(
-                        "[health] failing — proxies stopped until it recovers\n"
-                    )
+                    self._live_append("[health] failing — proxies stopped until it recovers\n")
                     await self.proxies.stop_all()
                 logger.warning(
                     "health fail %d/%d",

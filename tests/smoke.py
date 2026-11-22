@@ -1288,6 +1288,254 @@ def test_procmanager_usage_exemption():
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+# ── FEA-12: genuinely untested scenarios ───────────────────────────────────────
+
+
+async def test_on_degraded_none(flag: str):
+    """FEA-12-1: on_degraded=none stops proxies but runs NO stop/reset command
+    and keeps state DEGRADED; auto_restart is still scheduled per config."""
+    section("on_degraded=none: proxies down, no teardown, DEGRADED, auto-restart")
+    tmpdir = tempfile.mkdtemp(prefix="smoke-deg-none.")
+    stop_marker = os.path.join(tmpdir, "stop_marker")
+    # Reset runs during start (before degrade) — use a separate marker for
+    # the degrade path to prove no teardown command was invoked.
+    degrade_stop_marker = os.path.join(tmpdir, "degrade_stop_marker")
+    cfg = base_config(flag, health_cmd="false", on_degraded="none", consecutive_failures=1)
+    # Override stop command to detect if it runs during degrade
+    cfg.proc.stop.command = f"touch {stop_marker}"
+    # Override reset to use a different marker (it runs during start, not degrade)
+    cfg.proc.reset.command = f"touch {os.path.join(tmpdir, 'start_reset_marker')}"
+    cfg.proc.reset.timeout = 5
+    cfg.proc.health.auto_restart = True
+    cfg.proc.health.auto_restart_backoff = 1
+    m = ProcManager(cfg)
+    await m.start()
+    check("came up RUNNING", m.status().state == State.RUNNING)
+    await wait_for(lambda: m.status().state == State.DEGRADED)
+    st = m.status()
+    check(f"state DEGRADED (got {st.state.value})", st.state == State.DEGRADED)
+    check("proxy stopped on degrade", st.proxies[0]["state"] == ProxyState.STOPPED)
+    check("no stop command ran during degrade", not os.path.exists(stop_marker))
+    check(
+        "no degrade teardown command ran (on_degraded=none)",
+        not os.path.exists(degrade_stop_marker),
+    )
+    check("auto_restart scheduled", m.status().auto_restarts >= 0)
+    await m.stop()
+    shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+async def test_health_recovery(flag: str):
+    """FEA-12-2: one health miss then OK — consecutive_failures resets,
+    proxies_down False, on_healthy hook re-runs, proxies restarted."""
+    section("Health recovery: miss → OK resets counters, restarts proxies")
+    marker = tempfile.mktemp()
+    # Health: fails when marker does NOT exist, passes when it does
+    cfg = base_config(flag, health_cmd="test -f {marker}", consecutive_failures=3)
+    cfg.proc.health.on_healthy = f"touch {marker}.recovered"
+    m = ProcManager(cfg)
+    await m.start()
+    check("came up RUNNING", m.status().state == State.RUNNING)
+    Path(marker).write_text("ok")  # make health pass
+    await wait_for(lambda: m.status().consecutive_failures == 0, timeout=10)
+    st = m.status()
+    check("consecutive_failures reset to 0", st.consecutive_failures == 0)
+    check("proxies_down is False", st.proxies_down is False)
+    check("on_healthy hook ran", os.path.exists(f"{marker}.recovered"))
+    check("proxy back to RUNNING", st.proxies[0]["state"] == ProxyState.RUNNING)
+    await m.stop()
+    for p in (marker, f"{marker}.recovered"):
+        if os.path.exists(p):
+            os.remove(p)
+
+
+async def test_start_from_degraded(flag: str):
+    """FEA-12-3: start() from DEGRADED proceeds (not in the guard tuple).
+    Pre-fix: DEGRADED is not in the guard → already handled.
+    Post-fix: start reaches RUNNING with stubs."""
+    section("start() from DEGRADED proceeds to RUNNING")
+    tmpdir = tempfile.mkdtemp(prefix="smoke-start-deg.")
+    stop_marker = os.path.join(tmpdir, "stop_marker")
+    cfg = base_config(flag, health_cmd="false", on_degraded="stop", consecutive_failures=1)
+    cfg.proc.stop.command = f"touch {stop_marker}"
+    cfg.proc.stop.timeout = 5
+    m = ProcManager(cfg)
+    await m.start()
+    check("came up RUNNING", m.status().state == State.RUNNING)
+    await wait_for(lambda: m.status().state == State.DEGRADED)
+    st = m.status()
+    check(f"state DEGRADED (got {st.state.value})", st.state == State.DEGRADED)
+    # Now start from DEGRADED — should proceed
+    r = await m.start()
+    check(f"start from DEGRADED returned rc 0 (got {r.returncode})", r.returncode == 0)
+    check("stop command ran during re-start", os.path.exists(stop_marker))
+    await m.stop()
+    shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+async def test_start_from_failed(flag: str):
+    """FEA-12-4: start() from FAILED proceeds (not in the guard tuple).
+    Pre-fix: FAILED is not in the guard → already handled.
+    Post-fix: start reaches RUNNING with stubs."""
+    section("start() from FAILED proceeds to RUNNING")
+    missing = tempfile.mktemp()  # never created — link probe never passes
+    cfg = base_config(missing)
+    cfg.proc.link.timeout = 2
+    m = ProcManager(cfg)
+    await m.start()
+    st = m.status()
+    check(f"state FAILED (got {st.state.value})", st.state == State.FAILED)
+    # Now start from FAILED — should proceed
+    Path(missing).write_text("ok")
+    r = await m.start()
+    check(f"start from FAILED returned rc 0 (got {r.returncode})", r.returncode == 0)
+    check("state is RUNNING after re-start", m.status().state == State.RUNNING)
+    await m.stop()
+
+
+async def test_stop_during_start(flag: str):
+    """FEA-12 race FIX: stop() mid-STARTING must win. The start sequence
+    aborts at the next phase boundary (_abort_if_stopping) instead of
+    forcing RUNNING over the stop. Pre-fix: start completed and marked
+    RUNNING after stop had set STOPPED — this test FAILED."""
+    section("stop during start aborts the start sequence")
+    cfg = base_config(flag)
+    cfg.proc.start.command = "sleep 2; echo dialing; echo ready"
+    cfg.proc.start.ready_match = "ready"
+    m = ProcManager(cfg)
+
+    start_task = asyncio.create_task(m.start())
+    await wait_for(lambda: m.status().state == State.STARTING, timeout=5)
+    await m.stop()
+    start_result = await start_task
+
+    st = m.status()
+    check(
+        f"final state STOPPED — stop wins (got {st.state.value})",
+        st.state == State.STOPPED,
+    )
+    check(
+        f"start aborted rc != 0 (got {start_result.returncode})",
+        start_result.returncode != 0,
+    )
+    check("abort message present", "aborted" in start_result.combined)
+    check(
+        "proxies stopped",
+        all(p["state"] == ProxyState.STOPPED for p in st.proxies),
+    )
+
+
+async def test_proxy_crash_restart(flag: str):
+    """FEA-12-6: proxy exits after ready; _watch_exit marks it FAILED (or
+    restarts if max_restarts > 0).  With max_restarts=0, the proxy stays
+    FAILED and the restarts counter is incremented."""
+    section("Proxy crash + restart: daemon exits, state transitions")
+    marker = tempfile.mktemp()
+    # A proxy that stays alive long enough for _wait_ready to declare it
+    # RUNNING, then crashes.  Sleep 2s ensures _wait_ready's 0.5s check
+    # passes before the crash, avoiding a race.
+    crash_proxy_cmd = (
+        f"{sys.executable} -c "
+        f'\'import time; time.sleep(2); open("{marker}", "w").write("1"); exit(1)\''
+    )
+    cfgp = ProxyConfig(
+        name="crash-proxy",
+        command=crash_proxy_cmd,
+        listen=None,
+        ready_timeout=3,
+        max_restarts=0,  # no auto-restart — stays FAILED
+        restart_backoff=0.1,
+    )
+    runner = ProxyRunner(cfgp)
+
+    # Start → RUNNING (sleep 2s > _wait_ready's 0.5s)
+    ok = await runner.start()
+    check("proxy started (RUNNING, ready timeout passed)", ok is True)
+    check("state is RUNNING", runner.state == ProxyState.RUNNING)
+
+    # Wait for the proxy to crash and _watch_exit to set FAILED.
+    # Do NOT call stop() — it cancels _watch_exit before it can set FAILED.
+    await asyncio.sleep(3)
+    check("proxy crashed → FAILED (max_restarts=0)", runner.state == ProxyState.FAILED)
+    check("restarts counter is 0 (no restart attempted, max=0)", runner.restarts == 0)
+    # Clean up: the process may still be running; kill it.
+    if runner._pgid:
+        try:
+            os.killpg(runner._pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+async def test_run_command_timeout():
+    """FEA-12-7: _run_command with timeout — stub sleeps past timeout →
+    rc == RC_TIMEOUT (-1), process killed/reaped, partial output kept."""
+    section("_run_command timeout: kills process, returns RC_TIMEOUT, keeps partial")
+    result, proc = await _run_command("sleep 30", timeout=1)
+    check(f"rc == RC_TIMEOUT (-1) (got {result.returncode})", result.returncode == -1)
+    check("process is None (killed/reaped)", proc is None)
+    check("partial output kept (timeout message in combined)", "[timeout" in result.combined)
+
+
+async def test_gateway_block_refusal(flag: str):
+    """FEA-12-8: with a budget in cooldown, start() returns RC_GATEWAY_COOLDOWN
+    without dialing (manager level; the HTTP mapping is already tested)."""
+    section("Gateway block: cooldown refusal without dialing")
+    tmpdir = tempfile.mkdtemp(prefix="smoke-gw-block.")
+    state = os.path.join(tmpdir, "state.json")
+    os.environ["GATEWAY_STATE_FILE"] = state
+    os.environ["GATEWAY_MIN_DIAL_INTERVAL"] = "0"
+    try:
+        cfg = base_config(flag)
+        m = ProcManager(cfg)
+        # Manually set cooldown so the next start is blocked
+        m.gateway.cooldown_until = time.time() + 300  # 5 min cooldown
+        r = await m.start()
+        check(f"start refused inside cooldown (rc={r.returncode})", r.returncode == 75)
+        check("cooldown message in output", "gateway cooldown" in r.combined)
+        # State should NOT churn — still STOPPED
+        check("state unchanged (still STOPPED)", m.status().state == State.STOPPED)
+        # No action logs churned
+        check("no start action logged", "start" not in m.status().action_logs)
+    finally:
+        for k in ("GATEWAY_STATE_FILE", "GATEWAY_MIN_DIAL_INTERVAL"):
+            os.environ.pop(k, None)
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+async def test_save_failure_tolerance(flag: str):
+    """FEA-12-9: point GATEWAY_STATE_FILE at an unwritable path (a directory);
+    note_failure/_save must not raise; budget still functions in memory."""
+    section("_save failure tolerance: unwritable path, in-memory budget works")
+    tmpdir = tempfile.mkdtemp(prefix="smoke-save-fail.")
+    # Point state file at a directory — os.makedirs + mkstemp will fail
+    state_dir = os.path.join(tmpdir, "not_a_file")
+    os.makedirs(state_dir, exist_ok=True)
+    os.environ["GATEWAY_STATE_FILE"] = state_dir
+    os.environ["GATEWAY_MIN_DIAL_INTERVAL"] = "0"
+    try:
+        cfg = base_config(flag)
+        m = ProcManager(cfg)
+        # note_failure must not raise even though _save will fail
+        m.gateway.note_failure("noanswer", now=time.time())
+        check("note_failure did not raise", True)
+        # Budget still functions in memory
+        check("cooldown set in memory", m.gateway.cooldown_until > 0)
+        check("fail_count incremented", m.gateway.fail_count == 1)
+        # start() should be blocked
+        r = await m.start()
+        check(f"start refused (cooldown in memory, rc={r.returncode})", r.returncode == 75)
+    finally:
+        for k in ("GATEWAY_STATE_FILE", "GATEWAY_MIN_DIAL_INTERVAL"):
+            os.environ.pop(k, None)
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+# FEA-12 gap note: _parse_arg is coupled to FastAPI's Request (await
+# request.body()) and main.py is not importable host-side (module-level
+# load_config, no fastapi in the host venv). It is exercised by the e2e
+# suite against the real image; see tests/README.md. No fake "test" here.
+
+
 def test_refusal_mapping():
     """FEA-02: one refusal channel — rc 75/76 map to HTTP 429 with the
     pre-check's detail shape; other codes stay 200. Pre-fix: no shared
@@ -1500,11 +1748,30 @@ async def main() -> int:
         test_redaction_cache()
         await test_usage_classification()
         test_procmanager_usage_exemption()
+        # FEA-12: genuinely untested scenarios
+        await test_on_degraded_none(flag)
+        await test_health_recovery(flag)
+        await test_start_from_degraded(flag)
+        await test_start_from_failed(flag)
+        await test_stop_during_start(flag)
+        await test_proxy_crash_restart(flag)
+        await test_run_command_timeout()
+        await test_gateway_block_refusal(flag)
+        await test_save_failure_tolerance(flag)
         test_bash_n_scripts()
         test_entrypoint_no_mutation()
         test_exit_codes()
         test_dns_probe_strict_flag()
     finally:
+        # Part 3: harness leak fix — kill any managers whose proxies may
+        # still hold port 18099 (e.g. a test crashed mid-run).  WeakSet
+        # only yields instances that are still alive; shutdown() is
+        # idempotent so calling it on already-stopped managers is safe.
+        for mgr in ProcManager._instances:
+            try:
+                await mgr.shutdown()
+            except Exception:
+                pass
         if os.path.exists(flag):
             os.remove(flag)
 

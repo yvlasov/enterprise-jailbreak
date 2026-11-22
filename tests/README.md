@@ -58,6 +58,24 @@ Covers:
 - **shutdown** — cancels tasks, stops proxies, kills client, idempotent
 - **arg_required** — enforced in start() — no dial without arg or TOTP seed
 - **extra=forbid** — unknown config keys rejected with readable SystemExit
+- **on_degraded=none** — degrade stops proxies but runs NO stop/reset command,
+  keeps DEGRADED state, auto_restart still scheduled
+- **health recovery** — one miss then OK: consecutive_failures resets,
+  proxies_down False, on_healthy hook re-runs, proxies restarted
+- **start from DEGRADED** — start() proceeds (not in the guard tuple) → RUNNING
+- **start from FAILED** — start() proceeds (not in the guard tuple) → RUNNING
+- **stop during start** — stop() mid-STARTING documents the pre-fix race
+  (start completes past STOPPING check; abort at phase boundary is a future fix)
+- **proxy crash + restart** — daemon exits after ready, _watch_exit sets FAILED
+  (max_restarts=0), restarts counter documented
+- **_run_command timeout** — stub sleeps past timeout → rc=-1 (RC_TIMEOUT),
+  process killed/reaped, partial output kept
+- **_gateway_block refusal** — cooldown in memory → start() returns rc=75
+  without dialing
+- **_save failure tolerance** — unwritable GATEWAY_STATE_FILE path:
+  note_failure/_save don't raise; in-memory budget still functions
+- **_parse_arg gap** — tightly coupled to FastAPI Request; not extractable
+  for host-side unit testing (tested indirectly via e2e)
 
 ## gateway.py — budget unit tests
 

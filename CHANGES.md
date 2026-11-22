@@ -43,6 +43,18 @@ Backlog audit fixes (working tree → committed; no image tag yet):
     `consecutive_failures` metric, `proxies_down` badge note, and a
     compact gateway detail line (fail_count, last_class, daemon_suspect,
     min_dial_interval); dead CSS vars removed.
+- FEA-12: smoke test gap coverage — 9 genuinely untested scenarios locked
+  down: `on_degraded=none` (no teardown, DEGRADED kept), health recovery
+  (counters reset, proxies restarted), start from DEGRADED/FAILED (proceeds),
+  stop-during-start (race documented), proxy crash + restart (FAILED state),
+  `_run_command` timeout (rc=-1), `_gateway_block` refusal (rc=75),
+  `_save` failure tolerance (in-memory budget), `_parse_arg` gap documented.
+- FEA-15: async/IO hardening — mtime-aware cache for `/proxy.pac` and `/`
+  (bind-mount reload), `_save()` trade-off comment (sync on dial path),
+  lock discipline comment (state transitions vs lock-free snapshots).
+- Harness leak fix: `ProcManager._instances` WeakSet registry; smoke.py
+  `main()` finally-block shuts down live instances before removing flag,
+  preventing port 18099 leaks after crashes.
 
 ## v0.9.7 — health "flaps" were CONGESTION, not reconnects: tolerate both
 

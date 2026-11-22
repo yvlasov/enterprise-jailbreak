@@ -139,9 +139,7 @@ class BudgetConfig:
             )
         _check("GATEWAY_COOLDOWN_FACTOR", cfg.cooldown_factor, 1, None)
         _check("GATEWAY_JITTER", cfg.jitter, 0, 1)
-        _check(
-            "GATEWAY_OTP_REUSE_WINDOW", cfg.otp_reuse_window, 0, None, strict_lo=True
-        )
+        _check("GATEWAY_OTP_REUSE_WINDOW", cfg.otp_reuse_window, 0, None, strict_lo=True)
         _check("GATEWAY_IPC_COOLDOWN", cfg.ipc_cooldown, 0, None)
 
         return cfg
@@ -187,6 +185,14 @@ class GatewayBudget:
         self._last_arg_at = float(raw.get("last_arg_at", 0.0))
 
     def _save(self) -> None:
+        """Write budget state to disk (atomic via temp+rename).
+
+        Called from sync methods (note_dial_started, note_failure, note_success,
+        note_arg) on the dial path.  The file is small (~200 bytes), there is
+        only one user, and the caller already holds the asyncio lock — so a
+        blocking open/write/replace is acceptable.  Threading this through
+        as async would add complexity without measurable benefit.
+        """
         data = {
             "last_dial_at": self.last_dial_at,
             "cooldown_until": self.cooldown_until,
@@ -223,9 +229,7 @@ class GatewayBudget:
         """Seconds until the next dial is allowed. 0 = dial now."""
         now = time.time() if now is None else now
         spacing = (
-            self.cfg.min_dial_interval - (now - self.last_dial_at)
-            if self.last_dial_at > 0
-            else 0.0
+            self.cfg.min_dial_interval - (now - self.last_dial_at) if self.last_dial_at > 0 else 0.0
         )
         cooldown = self.cooldown_until - now
         return max(0.0, spacing, cooldown)
@@ -279,10 +283,7 @@ class GatewayBudget:
         the reuse window. Only the hash is stored — never the code itself."""
         now = time.time() if now is None else now
         digest = hashlib.sha256(arg.encode()).hexdigest()
-        return (
-            self._last_arg_hash == digest
-            and now - self._last_arg_at < self.cfg.otp_reuse_window
-        )
+        return self._last_arg_hash == digest and now - self._last_arg_at < self.cfg.otp_reuse_window
 
     def note_arg(self, arg: str, now: Optional[float] = None) -> None:
         now = time.time() if now is None else now
