@@ -3,9 +3,9 @@
 Image tags are the unit of release; dev compose tracks `:latest` (`make build`
 stamps `$(VERSION)` alongside `:latest`).
 
-## Unreleased (2026-11-21)
+## v0.10.0 — backlog audit: lifecycle races, config surface, hardening, docs (2026-11-22)
 
-Backlog audit fixes (working tree → committed; no image tag yet):
+Backlog audit fixes (committed and git-tagged; image build pending):
 
 - Lifecycle guards: `/start` during STOPPING is a no-op (BUG-05); a
   FAILED-but-serving proxy is never re-spawned over the escaped daemon
