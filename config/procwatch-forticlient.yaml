@@ -6,6 +6,8 @@ proc:
   # Idempotent teardown — runs before every start so the link always begins clean.
   reset:
     command: "/opt/vpn/vpn-reset-forticlient.sh"
+    # Forti ladder worst case: TERM wait 10s + pppd 1s + iface wait 10s + dns/resolv
+    # ≈ 22s — 30 covers it. (CheckPoint needs 40: disconnect 10s + bounce + settle.)
     timeout: 30
 
   start:
@@ -17,7 +19,9 @@ proc:
 
   stop:
     command: "/opt/vpn/vpn-stop-forticlient.sh"
-    timeout: 10
+    # stop delegates to the reset script (BUG-10) — the timeout must cover the
+    # same ~22s worst-case ladder, not the old hand-rolled 5s pkill.
+    timeout: 30
 
   # "the client says connected" is not "the tunnel is usable" — proxies wait for these
   link:

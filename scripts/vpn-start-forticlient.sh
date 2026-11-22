@@ -50,8 +50,13 @@ read -ra DNS_ARGS <<< "${FORTI_VPN_DNS_ARGS:---set-dns=0 --pppd-no-peerdns}"
 
 # DNS is applied by ProcWatch when the health check turns OK, not here.
 
+# FORTI_VPN_DEBUG=1 raises openfortivpn verbosity (parity with CHECKPOINT_VPN_DEBUG).
+VERBOSE_ARGS=()
+[ "${FORTI_VPN_DEBUG:-0}" = "1" ] && VERBOSE_ARGS+=(-v)
+
 exec openfortivpn "${FORTI_VPN_HOST}:${FORTI_VPN_PORT:-443}" \
     --username="${FORTI_VPN_USER}" \
     --cookie="${COOKIE}" \
     "${DNS_ARGS[@]}" \
+    "${VERBOSE_ARGS[@]}" \
     ${FORTI_VPN_TRUSTED_CERT:+--trusted-cert="${FORTI_VPN_TRUSTED_CERT}"}

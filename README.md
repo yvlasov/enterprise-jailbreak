@@ -381,6 +381,12 @@ docker run \
 Requires `NET_ADMIN` and the host Docker socket mount. The `yvlasov/forti-cookie` image is accessed
 directly from the host daemon — no image loading step needed.
 
+> **Health-target caveat:** the Forti default health probe pings `8.8.8.8`, which
+> only proves the tunnel carries traffic for a **full-tunnel** VPN. For split-tunnel
+> setups set `FORTI_VPN_HEALTH_DNS` to an internal name (or `FORTI_VPN_HEALTH_IP`
+> to an internal host) — see the health-probe ladder above. `FORTI_VPN_DEBUG=1`
+> enables openfortivpn verbose logging.
+
 The host must have the `ppp` kernel module loaded and `/dev/ppp` device available.
 For OrbStack on macOS, run once in the OrbStack VM:
 
