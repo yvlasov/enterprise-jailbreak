@@ -43,18 +43,29 @@ Backlog audit fixes (working tree → committed; no image tag yet):
     `consecutive_failures` metric, `proxies_down` badge note, and a
     compact gateway detail line (fail_count, last_class, daemon_suspect,
     min_dial_interval); dead CSS vars removed.
-- FEA-12: smoke test gap coverage — 9 genuinely untested scenarios locked
+- FEA-12: smoke test gap coverage — 8 genuinely untested scenarios locked
   down: `on_degraded=none` (no teardown, DEGRADED kept), health recovery
   (counters reset, proxies restarted), start from DEGRADED/FAILED (proceeds),
-  stop-during-start (race documented), proxy crash + restart (FAILED state),
-  `_run_command` timeout (rc=-1), `_gateway_block` refusal (rc=75),
-  `_save` failure tolerance (in-memory budget), `_parse_arg` gap documented.
+  stop-during-start (race FOUND and FIXED — phase-boundary abort guards let
+  a concurrent stop win; strict test fails with the guards disabled),
+  proxy crash + restart (FAILED state), `_run_command` timeout (rc=-1),
+  `_gateway_block` refusal (rc=75), `_save` failure tolerance (in-memory
+  budget). `_parse_arg` stays e2e-covered (FastAPI-coupled, documented gap).
 - FEA-15: async/IO hardening — mtime-aware cache for `/proxy.pac` and `/`
   (bind-mount reload), `_save()` trade-off comment (sync on dial path),
   lock discipline comment (state transitions vs lock-free snapshots).
 - Harness leak fix: `ProcManager._instances` WeakSet registry; smoke.py
   `main()` finally-block shuts down live instances before removing flag,
   preventing port 18099 leaks after crashes.
+- Tooling & probes (FEA-07/08/10/14): ruff + `make lint` (E/F/W, line-length
+  100); script exit-code contract documented + contract tests;
+  `DNS_PROBE_REQUIRE_ANSWER=1` opt-in strict DNS mode (lenient default kept);
+  supervised e2e fixture variant (`proxy-run.sh`, `on_degraded: stop`) +
+  `FIXTURE=` support + orphan-process assertion + `make test-e2e` target.
+- Forti parity (CFG-05/08): stop timeout 10→30 (stop delegates to the reset
+  ladder — must cover its ~22s worst case); timeout rationale comments;
+  `FORTI_VPN_DEBUG=1` → openfortivpn `-v`; 8.8.8.8 health default documented
+  as full-tunnel-only; env-naming convention note in `.env.example`.
 
 ## v0.9.7 — health "flaps" were CONGESTION, not reconnects: tolerate both
 
