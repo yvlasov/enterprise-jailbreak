@@ -81,6 +81,7 @@ class StatusResponse(BaseModel):
     last_health_check_ago: Optional[float]
     last_health_ok: bool
     consecutive_failures: int
+    proxies_down: bool
     action_logs: dict
     proxies: list[dict]
     link_probes: list[dict]
@@ -154,6 +155,7 @@ def _build_status() -> StatusResponse:
         last_health_check_ago=last_ago,
         last_health_ok=st.last_health_ok,
         consecutive_failures=st.consecutive_failures,
+        proxies_down=st.proxies_down,
         action_logs=st.action_logs,
         proxies=st.proxies,
         link_probes=st.link_probes,

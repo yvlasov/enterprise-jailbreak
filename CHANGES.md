@@ -66,6 +66,14 @@ Backlog audit fixes (committed and git-tagged; image build pending):
   ladder — must cover its ~22s worst case); timeout rationale comments;
   `FORTI_VPN_DEBUG=1` → openfortivpn `-v`; 8.8.8.8 health default documented
   as full-tunnel-only; env-naming convention note in `.env.example`.
+- Live-try hotfixes (found on the first production boot of v0.10.0):
+  checkpoint entrypoint crash-loop fixed (`VPN_DNS_PROBE` unbound under
+  `set -u` after CFG-04 removed the CheckPoint assignment — the shared
+  renderer still expects it); `/status` now actually carries `proxies_down`
+  (FEA-01 was wired in the manager but dropped by the API response model).
+  New `tests/e2e-checkpoint.sh` + `make test-e2e-checkpoint`: checkpoint-
+  profile boot regression on a throwaway container (the main e2e suite only
+  exercises forticlient — the gap that let both bugs through).
 
 ## v0.9.7 — health "flaps" were CONGESTION, not reconnects: tolerate both
 

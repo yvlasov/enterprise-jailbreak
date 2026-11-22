@@ -49,6 +49,10 @@ case "$VPN_TYPE" in
     VPN_HEALTH_PORT="${CHECKPOINT_VPN_HEALTH_PORT:-}"
     VPN_HEALTH_DNS="${CHECKPOINT_VPN_HEALTH_DNS:-}"
     VPN_HEALTH_CMD_OVERRIDE="${CHECKPOINT_VPN_HEALTH_CMD:-}"
+    # CheckPoint has no DNS_PROBE readiness gate (removed v0.9.2 — the DNS
+    # health probe proves resolution directly). The shared renderer below
+    # still expects the variable under set -u; empty = delete the token line.
+    VPN_DNS_PROBE=""
     # CheckPoint needs an OTP typed in, so the UI should insist on one.
     ARG_REQUIRED="${ARG_REQUIRED:-true}"
     PROCWATCH_TEMPLATE=/config/procwatch-checkpoint.yaml

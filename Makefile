@@ -1,4 +1,4 @@
-.PHONY: help build publish test test-e2e test-ladder lint run-checkpoint run-forticlient
+.PHONY: help build publish test test-e2e test-e2e-checkpoint test-ladder lint run-checkpoint run-forticlient
 
 # Image tags are the unit of release (see CHANGES.md). build/push stamp
 # $(IMAGE):$(VERSION) and alias $(IMAGE) (= :latest) for the dev compose.
@@ -12,6 +12,7 @@ help:
 	@echo "  make publish          Build and publish $(IMAGE):$(VERSION) and :latest on Docker Hub"
 	@echo "  make test             Run the ProcWatch smoke + gateway tests (no Docker needed)"
 	@echo "  make test-e2e         Run the end-to-end container tests (builds the image first)"
+	@echo "  make test-e2e-checkpoint  Boot-regression for the checkpoint profile (throwaway, no dial)"
 	@echo "  make test-ladder      Run the gateway contact ladder tests (needs Docker)"
 	@echo "  make lint             Run ruff lint on procwatch/ tests/ tools/ (no Docker needed)"
 	@echo "  make run-checkpoint   Run with CheckPoint VPN (requires .env + secrets/checkpoint_vpn_password.txt)"
@@ -32,6 +33,9 @@ test:
 
 test-e2e:
 	BUILD=1 tests/e2e.sh
+
+test-e2e-checkpoint:
+	BUILD=1 tests/e2e-checkpoint.sh
 
 test-ladder:
 	BUILD=1 tests/ladder.sh
