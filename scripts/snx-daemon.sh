@@ -33,9 +33,17 @@ launch() {
     # No `tee`: same reasoning as entrypoint.sh — keep the pipeline child-free.
     setsid sh -c "exec snx-rs --mode command --config-file $CONF >> $LOG 2>&1" \
         </dev/null >/dev/null 2>&1 &
+    local pid
+    # The first poll can catch a daemon that is about to die on startup (bad
+    # config, no tun) — or its `sh -c` wrapper, whose cmdline also matches.
+    # Only a pid still matching after a short settle counts as started.
     if wait_for up; then
-        echo "[daemon] started (pid $(daemon_pid))"
-        return 0
+        sleep 0.5
+        pid=$(daemon_pid)
+        if [ -n "$pid" ]; then
+            echo "[daemon] started (pid $pid)"
+            return 0
+        fi
     fi
     echo "[daemon] FAILED to start — see $LOG"
     return 1

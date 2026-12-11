@@ -3,13 +3,15 @@
 # Image tags are the unit of release (see CHANGES.md). build/push stamp
 # $(IMAGE):$(VERSION) and alias $(IMAGE) (= :latest) for the dev compose.
 IMAGE ?= yvlasov/enterprise-jailbreak
-VERSION ?= v0.11.0
+VERSION ?= v0.11.1
 PLATFORM ?= linux/arm64
+# publish is one multi-arch manifest, so each host pulls its native image.
+PUBLISH_PLATFORMS ?= linux/amd64,linux/arm64
 
 help:
 	@echo "Usage:"
 	@echo "  make build            Build the enterprise-jailbreak Docker image ($(IMAGE):$(VERSION))"
-	@echo "  make publish          Build and publish $(IMAGE):$(VERSION) and :latest on Docker Hub"
+	@echo "  make publish          Build $(PUBLISH_PLATFORMS) and publish $(IMAGE):$(VERSION) and :latest on Docker Hub"
 	@echo "  make test             Run the ProcWatch smoke + gateway tests (no Docker needed)"
 	@echo "  make test-e2e         Run the end-to-end container tests (builds the image first)"
 	@echo "  make test-e2e-checkpoint  Boot-regression for the checkpoint profile (throwaway, no dial)"
@@ -21,9 +23,9 @@ help:
 build:
 	docker build --platform $(PLATFORM) -t $(IMAGE):$(VERSION) -t $(IMAGE) .
 
-publish: build
-	docker push $(IMAGE):$(VERSION)
-	docker push $(IMAGE)
+publish:
+	docker buildx build --platform $(PUBLISH_PLATFORMS) \
+		-t $(IMAGE):$(VERSION) -t $(IMAGE) --push .
 
 test:
 	@test -d .venv || python3 -m venv .venv

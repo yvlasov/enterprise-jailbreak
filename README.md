@@ -1,7 +1,7 @@
 
 # enterprise-jailbreak
 
-ARM64 Docker image by default; set `PLATFORM=linux/amd64` for x86. Supports FortiClient and CheckPoint VPN, dnsmasq, and two
+Published for `linux/amd64` and `linux/arm64` (from v0.11.1); local `make build` is ARM64 by default — set `PLATFORM=linux/amd64` for x86. Supports FortiClient and CheckPoint VPN, dnsmasq, and two
 proxies whose lifetime is bound to the tunnel.
 
 | Port | Service | Notes |

@@ -3,6 +3,18 @@
 Image tags are the unit of release; dev compose tracks `:latest` (`make build`
 stamps `$(VERSION)` alongside `:latest`).
 
+## v0.11.1 — daemon start check, multi-arch images (2026-12-11)
+
+- `snx-daemon.sh` reported a daemon that died right after launch as
+  started (`started (pid )`, rc 0): the first poll could catch the dying
+  process or its `sh -c` wrapper. A pid must still match after a 0.5 s
+  settle. Found by running `ladder.sh` on amd64 under emulation.
+- `make publish` builds `linux/amd64` and `linux/arm64` into one manifest
+  (`PUBLISH_PLATFORMS`). Earlier releases were arm64-only. `make build`
+  stays single-arch (`PLATFORM`) for local use.
+- Verified on both architectures: ladder 28/28, e2e-checkpoint 6/6; e2e
+  28/28 on amd64.
+
 ## v0.11.0 — simplified CheckPoint control and state machine (2026-12-11)
 
 Breaking: `/status` drops `gateway` and gains `last_error`; refusals are
