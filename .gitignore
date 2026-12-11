@@ -11,6 +11,7 @@ DESCRIPTION.md
 *.pac
 .venv/
 .agent/
+.agents/
 settings.local.json
 # local backlog/handover doc — carries deployment-specific identifiers
 TODO.md
