@@ -126,17 +126,24 @@ async def test_happy_path(flag: str):
 
 
 async def test_degrade(flag: str):
-    section("health failure → DEGRADED → proxies down + reset")
+    section("health failure → DEGRADED (miss 2) → disconnect → FAILED(health)")
     m = ProcManager(base_config(flag, health_cmd="false"))
     await m.start()
     check("came up RUNNING", m.status().state == State.RUNNING)
-    await wait_for(lambda: m.status().state == State.DEGRADED)
+    reset_before = m.status().action_logs["reset"]["timestamp"]
+    await wait_for(lambda: m.status().state == State.FAILED)
     st = m.status()
-    check(f"state DEGRADED (got {st.state.value})", st.state == State.DEGRADED)
-    check("proxy stopped on degrade", st.proxies[0]["state"] == ProxyState.STOPPED)
-    check("proxy port closed on degrade", not await port_open())
-    check("reset ran on degrade", st.action_logs["reset"]["timestamp"] > 0)
+    check(f"state FAILED (got {st.state.value})", st.state == State.FAILED)
+    check(
+        f"last_error names health (got {st.last_error})",
+        bool(st.last_error) and st.last_error.startswith("health"),
+    )
+    check("proxy stopped on tunnel loss", st.proxies[0]["state"] == ProxyState.STOPPED)
+    check("proxy port closed on tunnel loss", not await port_open())
+    check("reset ran on tunnel loss", st.action_logs["reset"]["timestamp"] > reset_before)
+    check("never re-dialed (auto_restart off)", st.state == State.FAILED)
     await m.stop()
+    check("stop clears last_error", m.status().last_error is None)
 
 
 async def test_auto_restart_blocked_by_arg(flag: str):
@@ -155,16 +162,16 @@ async def test_auto_restart_blocked_by_arg(flag: str):
     m = ProcManager(cfg)
     await m.start(arg="123456")
     check("came up RUNNING", m.status().state == State.RUNNING)
-    saw_degraded = False
+    saw_failed = False
 
     def scheduled():
-        nonlocal saw_degraded
-        if m.status().state == State.DEGRADED:
-            saw_degraded = True
+        nonlocal saw_failed
+        if m.status().state == State.FAILED:
+            saw_failed = True
         return m.status().auto_restarts >= 1
 
     await wait_for(scheduled, timeout=10)
-    check("went DEGRADED on health failure", saw_degraded)
+    check("went FAILED on health failure", saw_failed)
     check(
         "auto_restart did NOT redial (arg required, no seed)",
         m.status().auto_restarts == 0,
@@ -342,16 +349,16 @@ async def test_auto_restart():
     )
     await m.start()
     check("came up RUNNING", m.status().state == State.RUNNING)
-    saw_degraded = False
+    saw_failed = False
 
     def scheduled():
-        nonlocal saw_degraded
-        if m.status().state == State.DEGRADED:
-            saw_degraded = True
+        nonlocal saw_failed
+        if m.status().state == State.FAILED:
+            saw_failed = True
         return m.status().auto_restarts >= 1
 
     await wait_for(scheduled, timeout=10)
-    check("went DEGRADED on health failure", saw_degraded)
+    check("went FAILED on health failure", saw_failed)
     check(
         f"scheduled an auto re-dial (n={m.status().auto_restarts})",
         m.status().auto_restarts >= 1,
@@ -510,66 +517,33 @@ async def test_redaction():
     del os.environ["FORTI_VPN_PASSWORD"]
 
 
-async def test_gateway_budget(flag: str):
-    """The corporate gateway counts dial attempts; the governor must refuse
-    a second dial inside the cooldown, and that refusal must survive a
-    process restart (the operator's recovery IS a container restart)."""
-    section("gateway budget: cooldown blocks dials, state survives restarts")
-    tmpdir = tempfile.mkdtemp(prefix="smoke-gw.")
-    state = os.path.join(tmpdir, "state.json")
-    os.environ["GATEWAY_STATE_FILE"] = state
-    os.environ["GATEWAY_MIN_DIAL_INTERVAL"] = "0"
-    os.environ["GATEWAY_COOLDOWN_BASE"] = "600"
-    os.environ["GATEWAY_IPC_COOLDOWN"] = "0"  # ipc pacing tested in unit tests
+async def test_no_pacing_otp_guard(flag: str):
+    """docs/state-machine.md: no dial pacing — a failed dial ends in FAILED
+    with last_error and the next human start is accepted at once. Only the
+    OTP reuse guard refuses: the same code again is rc 76 (HTTP 409)."""
+    section("failed dial → FAILED(class); no cooldown; OTP reuse refused")
+    os.environ["OTP_REUSE_WINDOW"] = "90"
     try:
         cfg = base_config(flag)
-        cfg.proc.start.command = "echo dialing; echo 'ERROR: [noanswer] gateway silent'; exit 1"
+        cfg.proc.start.command = "echo dialing; echo 'ERROR: [noanswer] no confirmation'; exit 1"
         m = ProcManager(cfg)
-        check("governor enabled from env", m.gateway is not None)
-        r1 = await m.start()
+        check("OTP guard enabled from env", m.otp_guard is not None)
+        r1 = await m.start(arg="111111")
+        st = m.status()
         check(f"noanswer dial fails (rc={r1.returncode})", r1.returncode == 1)
-        check("failure classified as noanswer", m.gateway.last_class == "noanswer")
-        r2 = await m.start()
+        check(f"state FAILED (got {st.state.value})", st.state == State.FAILED)
         check(
-            f"second dial refused inside cooldown (rc={r2.returncode})",
-            r2.returncode == 75,
+            f"last_error carries the class (got {st.last_error})",
+            bool(st.last_error) and st.last_error.startswith("noanswer:"),
         )
-        check("refusal message names the cooldown", "gateway cooldown" in r2.combined)
+        check("disconnect procedure ran after the failure", "stop" in st.action_logs)
+        r2 = await m.start(arg="222222")
+        check(f"a fresh code dials immediately (rc={r2.returncode})", r2.returncode == 1)
+        r3 = await m.start(arg="222222")
+        check(f"same code again is refused (rc={r3.returncode})", r3.returncode == 76)
         check("a refusal does not churn state", m.status().state == State.FAILED)
-
-        m2 = ProcManager(cfg)  # simulates a container restart
-        check(
-            "cooldown survives the new process via the state file",
-            m2.gateway_blocked() > 0,
-        )
-
-        # ipc = stuck daemon: recovered LOCALLY, so no gateway cooldown.
-        cfg2 = base_config(flag)
-        cfg2.proc.start.command = "echo dialing; echo 'ERROR: [ipc] daemon stuck'; exit 1"
-        m3 = ProcManager(cfg2)
-        m3.gateway.cooldown_until = 0.0  # out of the noanswer window
-        r3 = await m3.start()
-        check(f"ipc dial fails (rc={r3.returncode})", r3.returncode == 1)
-        check("ipc imposes no gateway cooldown", m3.gateway.cooldown_until == 0)
-        check("ipc marks the daemon suspect", m3.gateway.daemon_suspect)
-
-        # OTP reuse: one code may answer exactly one challenge.
-        r4 = await m3.start(arg="123456")
-        check(f"ipc does not block the next dial (rc={r4.returncode})", r4.returncode == 1)
-        r5 = await m3.start(arg="123456")
-        check(
-            f"same OTP inside the reuse window is refused (rc={r5.returncode})",
-            r5.returncode == 76,
-        )
     finally:
-        for k in (
-            "GATEWAY_STATE_FILE",
-            "GATEWAY_MIN_DIAL_INTERVAL",
-            "GATEWAY_COOLDOWN_BASE",
-            "GATEWAY_IPC_COOLDOWN",
-        ):
-            os.environ.pop(k, None)
-        shutil.rmtree(tmpdir, ignore_errors=True)
+        os.environ.pop("OTP_REUSE_WINDOW", None)
 
 
 async def test_dns_prelink():
@@ -627,15 +601,15 @@ async def test_proxy_double_start():
 async def test_degrade_stop_uptime(flag: str):
     """BUG-08: on_degraded stop tears the tunnel down — a DEGRADED tunnel
     that was stopped must not keep showing a green uptime."""
-    section("on_degraded stop clears uptime in DEGRADED")
+    section("on_degraded stop clears uptime after tunnel loss")
     m = ProcManager(
         base_config(flag, health_cmd="false", on_degraded="stop", consecutive_failures=1)
     )
     await m.start()
     check("came up RUNNING with uptime", m.status().uptime is not None)
-    await wait_for(lambda: m.status().state == State.DEGRADED)
+    await wait_for(lambda: m.status().state == State.FAILED)
     st = m.status()
-    check(f"state DEGRADED (got {st.state.value})", st.state == State.DEGRADED)
+    check(f"state FAILED (got {st.state.value})", st.state == State.FAILED)
     check("stop command ran on degrade", "stop" in st.action_logs)
     check(f"uptime cleared after teardown (got {st.uptime})", st.uptime is None)
     await m.stop()
@@ -846,10 +820,7 @@ async def test_arg_required(flag: str):
     check(f"rc 2 when arg required but missing (got {r1.returncode})", r1.returncode == 2)
     check("message says argument required", "argument required" in r1.combined)
     check("state stays STOPPED (no churn)", m1.status().state == State.STOPPED)
-    check(
-        "no gateway budget touched (no dial)",
-        m1.gateway is None or m1.gateway.last_dial_at == 0.0,
-    )
+    check("no start action logged (no dial)", "start" not in m1.status().action_logs)
 
     # Case 2: arg_required=True, explicit arg provided → proceeds normally
     m2 = ProcManager(cfg)
@@ -1033,11 +1004,11 @@ async def test_teardown_consistency(flag: str):
     )
     await m_degrade_stop.start()
     check("degrade(stop): came up RUNNING", m_degrade_stop.status().state == State.RUNNING)
-    await wait_for(lambda: m_degrade_stop.status().state == State.DEGRADED)
+    await wait_for(lambda: m_degrade_stop.status().state == State.FAILED)
     st_ds = m_degrade_stop.status()
     check(
-        f"degrade(stop): state DEGRADED (got {st_ds.state.value})",
-        st_ds.state == State.DEGRADED,
+        f"degrade(stop): state FAILED (got {st_ds.state.value})",
+        st_ds.state == State.FAILED,
     )
     check("degrade(stop): action log has 'stop'", "stop" in st_ds.action_logs)
     # counters preserved on degrade
@@ -1053,11 +1024,11 @@ async def test_teardown_consistency(flag: str):
         "degrade(reset): came up RUNNING",
         m_degrade_reset.status().state == State.RUNNING,
     )
-    await wait_for(lambda: m_degrade_reset.status().state == State.DEGRADED)
+    await wait_for(lambda: m_degrade_reset.status().state == State.FAILED)
     st_dr = m_degrade_reset.status()
     check(
-        f"degrade(reset): state DEGRADED (got {st_dr.state.value})",
-        st_dr.state == State.DEGRADED,
+        f"degrade(reset): state FAILED (got {st_dr.state.value})",
+        st_dr.state == State.FAILED,
     )
     check("degrade(reset): action log has 'reset'", "reset" in st_dr.action_logs)
     await m_degrade_reset.stop()
@@ -1080,36 +1051,46 @@ async def test_teardown_consistency(flag: str):
     shutil.rmtree(tmpdir, ignore_errors=True)
 
 
-async def test_proxies_down_flag(flag: str):
-    """FEA-01: proxies_down=True when 2-miss proxy-stop fires;
-    False after recovery or start/stop."""
-    section("FEA-01: proxies_down state machine")
-    m = ProcManager(base_config(flag, health_cmd="false", consecutive_failures=3))
+async def test_degraded_state(flag: str):
+    """docs/state-machine.md §2: miss 2 → DEGRADED (proxies down, the
+    proxies_down API field mirrors it); health OK → back to RUNNING with
+    proxies up; stop from DEGRADED → STOPPED; start from DEGRADED refused."""
+    section("DEGRADED: miss 2 → proxies down → recovery → RUNNING")
+    marker = tempfile.mktemp()
+    Path(marker).write_text("ok")
+    cfg = base_config(flag, health_cmd=f"test -f {marker}", consecutive_failures=10)
+    m = ProcManager(cfg)
     await m.start()
     check("came up RUNNING, proxies_down=False", m.status().proxies_down is False)
 
-    # Drive 2 health misses → proxies_down=True
-    await wait_for(lambda: m.status().consecutive_failures >= 2, timeout=10)
+    os.remove(marker)  # health starts failing
+    await wait_for(lambda: m.status().state == State.DEGRADED, timeout=10)
     st = m.status()
-    check(f"proxies_down=True after 2 misses (got {st.proxies_down})", st.proxies_down)
-    check("state still RUNNING (not DEGRADED yet)", st.state == State.RUNNING)
+    check(f"state DEGRADED after 2 misses (got {st.state.value})", st.state == State.DEGRADED)
+    check("proxies_down mirrors DEGRADED", st.proxies_down is True)
+    check("proxy stopped in DEGRADED", st.proxies[0]["state"] == ProxyState.STOPPED)
+    r = await m.start()
+    check(f"start from DEGRADED refused (rc={r.returncode})", r.returncode == 1)
 
-    # Recovery: fix the health command, wait for OK
-    os.environ["SMOKE_HEALTH_OK"] = "1"
-    # Re-create the manager with a working health check
-    m2 = ProcManager(base_config(flag, health_cmd="true", consecutive_failures=3))
-    await m2.start()
-    await wait_for(lambda: m2.status().consecutive_failures == 0, timeout=10)
-    check("proxies_down=False after recovery", m2.status().proxies_down is False)
-    await m2.stop()
+    Path(marker).write_text("ok")  # health recovers
+    await wait_for(lambda: m.status().state == State.RUNNING, timeout=10)
+    st = m.status()
+    check(f"recovered to RUNNING (got {st.state.value})", st.state == State.RUNNING)
+    check("proxies_down cleared", st.proxies_down is False)
+    up = False
+    for _ in range(32):
+        if await port_open():
+            up = True
+            break
+        await asyncio.sleep(0.25)
+    check("proxy back up", up)
 
-    # Start also resets proxies_down
-    m3 = ProcManager(base_config(flag, health_cmd="false", consecutive_failures=3))
-    await m3.start()
-    await wait_for(lambda: m3.status().consecutive_failures >= 2, timeout=10)
-    check("proxies_down=True after misses", m3.status().proxies_down)
-    await m3.stop()
-    check("proxies_down=False after stop", m3.status().proxies_down is False)
+    os.remove(marker)
+    await wait_for(lambda: m.status().state == State.DEGRADED, timeout=10)
+    await m.stop()
+    st = m.status()
+    check(f"stop from DEGRADED → STOPPED (got {st.state.value})", st.state == State.STOPPED)
+    check("proxies_down False after stop", st.proxies_down is False)
 
 
 # ── discrimination tests for P2 hardening group ────────────────────────────────
@@ -1221,10 +1202,8 @@ def test_redaction_cache():
 
 
 async def test_usage_classification():
-    """CLN-07: [usage] marker classified as CLASS_USAGE and exempt from cooldown.
-    Pre-fix: hardcoded strings checked → Forti usage charged.
-    Post-fix: classify_start_output returns CLASS_USAGE → exempt."""
-    section("CLN-07: usage classification exempts from cooldown")
+    """CLN-07: [usage] marker classified as CLASS_USAGE."""
+    section("CLN-07: usage classification")
     from gateway import CLASS_USAGE, classify_start_output
 
     # [usage] marker → CLASS_USAGE
@@ -1241,51 +1220,6 @@ async def test_usage_classification():
         "bare ERROR still classified as client",
         classify_start_output("ERROR: something broke") == "client",
     )
-
-
-def test_procmanager_usage_exemption():
-    """CLN-07: ProcManager._record_dial_failure exempts CLASS_USAGE from cooldown."""
-    section("CLN-07: manager exempts usage class from cooldown")
-
-    tmpdir = tempfile.mkdtemp(prefix="smoke-cln07.")
-    state = os.path.join(tmpdir, "state.json")
-    os.environ["GATEWAY_STATE_FILE"] = state
-    os.environ["GATEWAY_MIN_DIAL_INTERVAL"] = "0"
-    try:
-        m = ProcManager(base_config(tempfile.mktemp()))
-        m.gateway.cooldown_until = 0.0  # reset cooldown
-
-        # Simulate a usage-class failure result
-        from manager import CommandResult
-
-        usage_result = CommandResult(
-            1,
-            "",
-            "ERROR: [usage] password is not set",
-            "ERROR: [usage] password is not set",
-        )
-        m._record_dial_failure(usage_result)
-        check(
-            "usage-class failure does NOT charge cooldown",
-            m.gateway.fail_count == 0,
-        )
-
-        # Simulate a non-usage failure → should charge
-        fail_result = CommandResult(
-            1,
-            "",
-            "ERROR: [noanswer] gateway silent",
-            "ERROR: [noanswer] gateway silent",
-        )
-        m._record_dial_failure(fail_result)
-        check(
-            "non-usage failure DOES charge cooldown",
-            m.gateway.fail_count == 1,
-        )
-    finally:
-        for k in ("GATEWAY_STATE_FILE", "GATEWAY_MIN_DIAL_INTERVAL"):
-            os.environ.pop(k, None)
-        shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 # ── FEA-12: genuinely untested scenarios ───────────────────────────────────────
@@ -1350,13 +1284,12 @@ async def test_health_recovery(flag: str):
 
 
 async def test_start_from_degraded(flag: str):
-    """FEA-12-3: start() from DEGRADED proceeds (not in the guard tuple).
-    Pre-fix: DEGRADED is not in the guard → already handled.
-    Post-fix: start reaches RUNNING with stubs."""
-    section("start() from DEGRADED proceeds to RUNNING")
+    """docs/state-machine.md §2: a start over a DEGRADED session is refused
+    (disconnect first); after stop the next start proceeds."""
+    section("start() from DEGRADED refused; stop, then start proceeds")
     tmpdir = tempfile.mkdtemp(prefix="smoke-start-deg.")
     stop_marker = os.path.join(tmpdir, "stop_marker")
-    cfg = base_config(flag, health_cmd="false", on_degraded="stop", consecutive_failures=1)
+    cfg = base_config(flag, health_cmd="false", on_degraded="none", consecutive_failures=1)
     cfg.proc.stop.command = f"touch {stop_marker}"
     cfg.proc.stop.timeout = 5
     m = ProcManager(cfg)
@@ -1365,10 +1298,16 @@ async def test_start_from_degraded(flag: str):
     await wait_for(lambda: m.status().state == State.DEGRADED)
     st = m.status()
     check(f"state DEGRADED (got {st.state.value})", st.state == State.DEGRADED)
-    # Now start from DEGRADED — should proceed
     r = await m.start()
-    check(f"start from DEGRADED returned rc 0 (got {r.returncode})", r.returncode == 0)
-    check("stop command ran during re-start", os.path.exists(stop_marker))
+    check(f"start from DEGRADED refused (rc={r.returncode})", r.returncode == 1)
+    check("refusal says stop first", "stop it first" in r.combined)
+    check("state still DEGRADED", m.status().state == State.DEGRADED)
+    await m.stop()
+    check("stop command ran", os.path.exists(stop_marker))
+    m.cfg.health.command = "true"
+    r = await m.start()
+    check(f"start after stop proceeds (rc={r.returncode})", r.returncode == 0)
+    check("state RUNNING", m.status().state == State.RUNNING)
     await m.stop()
     shutil.rmtree(tmpdir, ignore_errors=True)
 
@@ -1476,60 +1415,6 @@ async def test_run_command_timeout():
     check("partial output kept (timeout message in combined)", "[timeout" in result.combined)
 
 
-async def test_gateway_block_refusal(flag: str):
-    """FEA-12-8: with a budget in cooldown, start() returns RC_GATEWAY_COOLDOWN
-    without dialing (manager level; the HTTP mapping is already tested)."""
-    section("Gateway block: cooldown refusal without dialing")
-    tmpdir = tempfile.mkdtemp(prefix="smoke-gw-block.")
-    state = os.path.join(tmpdir, "state.json")
-    os.environ["GATEWAY_STATE_FILE"] = state
-    os.environ["GATEWAY_MIN_DIAL_INTERVAL"] = "0"
-    try:
-        cfg = base_config(flag)
-        m = ProcManager(cfg)
-        # Manually set cooldown so the next start is blocked
-        m.gateway.cooldown_until = time.time() + 300  # 5 min cooldown
-        r = await m.start()
-        check(f"start refused inside cooldown (rc={r.returncode})", r.returncode == 75)
-        check("cooldown message in output", "gateway cooldown" in r.combined)
-        # State should NOT churn — still STOPPED
-        check("state unchanged (still STOPPED)", m.status().state == State.STOPPED)
-        # No action logs churned
-        check("no start action logged", "start" not in m.status().action_logs)
-    finally:
-        for k in ("GATEWAY_STATE_FILE", "GATEWAY_MIN_DIAL_INTERVAL"):
-            os.environ.pop(k, None)
-        shutil.rmtree(tmpdir, ignore_errors=True)
-
-
-async def test_save_failure_tolerance(flag: str):
-    """FEA-12-9: point GATEWAY_STATE_FILE at an unwritable path (a directory);
-    note_failure/_save must not raise; budget still functions in memory."""
-    section("_save failure tolerance: unwritable path, in-memory budget works")
-    tmpdir = tempfile.mkdtemp(prefix="smoke-save-fail.")
-    # Point state file at a directory — os.makedirs + mkstemp will fail
-    state_dir = os.path.join(tmpdir, "not_a_file")
-    os.makedirs(state_dir, exist_ok=True)
-    os.environ["GATEWAY_STATE_FILE"] = state_dir
-    os.environ["GATEWAY_MIN_DIAL_INTERVAL"] = "0"
-    try:
-        cfg = base_config(flag)
-        m = ProcManager(cfg)
-        # note_failure must not raise even though _save will fail
-        m.gateway.note_failure("noanswer", now=time.time())
-        check("note_failure did not raise", True)
-        # Budget still functions in memory
-        check("cooldown set in memory", m.gateway.cooldown_until > 0)
-        check("fail_count incremented", m.gateway.fail_count == 1)
-        # start() should be blocked
-        r = await m.start()
-        check(f"start refused (cooldown in memory, rc={r.returncode})", r.returncode == 75)
-    finally:
-        for k in ("GATEWAY_STATE_FILE", "GATEWAY_MIN_DIAL_INTERVAL"):
-            os.environ.pop(k, None)
-        shutil.rmtree(tmpdir, ignore_errors=True)
-
-
 # FEA-12 gap note: _parse_arg is coupled to FastAPI's Request (await
 # request.body()) and main.py is not importable host-side (module-level
 # load_config, no fastapi in the host venv). It is exercised by the e2e
@@ -1537,24 +1422,18 @@ async def test_save_failure_tolerance(flag: str):
 
 
 def test_refusal_mapping():
-    """FEA-02: one refusal channel — rc 75/76 map to HTTP 429 with the
-    pre-check's detail shape; other codes stay 200. Pre-fix: no shared
-    mapper existed (manager rc 75/76 surfaced as 200 ok:false)."""
-    section("FEA-02: single refusal channel (rc → HTTP mapping)")
-    from manager import RC_GATEWAY_COOLDOWN, RC_OTP_REUSED, rc_to_http
+    """One refusal channel: OTP reuse (rc 76) maps to HTTP 409; everything
+    else stays 200 (ok:false when rc != 0). There is no cooldown (429) any more."""
+    section("refusal channel (rc → HTTP mapping)")
+    from manager import RC_OTP_REUSED, rc_to_http
 
-    sc, body = rc_to_http(RC_GATEWAY_COOLDOWN, "cooldown msg", 12.4)
-    check("rc 75 → 429", sc == 429)
+    sc, body = rc_to_http(RC_OTP_REUSED, "reuse msg")
+    check("rc 76 → 409", sc == 409)
     check(
-        "429 detail carries retry_after + message",
-        body["detail"]["retry_after"] == 13 and body["detail"]["message"] == "cooldown msg",
+        "409 detail carries reason + message",
+        body["detail"]["reason"] == "otp_reused" and body["detail"]["message"] == "reuse msg",
     )
-    sc2, body2 = rc_to_http(RC_OTP_REUSED, "reuse msg")
-    check("rc 76 → 429", sc2 == 429)
-    check(
-        "rc 76 retry_after is None (wait for the next code, not a timer)",
-        body2["detail"]["retry_after"] is None,
-    )
+    check("rc 75 is a plain failure now", rc_to_http(75, "x")[0] == 200)
     sc3, body3 = rc_to_http(0, "ok")
     check("rc 0 → 200 ok:true", sc3 == 200 and body3["ok"] is True)
     sc4, body4 = rc_to_http(1, "fail")
@@ -1568,6 +1447,10 @@ def test_bash_n_scripts():
         "scripts/vpn-start-forticlient.sh",
         "scripts/vpn-reset-forticlient.sh",
         "scripts/vpn-stop-forticlient.sh",
+        "scripts/snx-daemon.sh",
+        "scripts/checkpoint-session-clear.sh",
+        "scripts/vpn-reset-checkpoint.sh",
+        "scripts/vpn-stop-checkpoint.sh",
         "entrypoint.sh",
     ]
     for script in scripts:
@@ -1723,7 +1606,7 @@ async def main() -> int:
         test_config_errors()
         test_extra_forbid()
         await test_redaction()
-        await test_gateway_budget(flag)
+        await test_no_pacing_otp_guard(flag)
         await test_dns_prelink()
         await test_proxy_double_start()
         await test_degrade_stop_uptime(flag)
@@ -1738,8 +1621,8 @@ async def main() -> int:
         await test_teardown_consistency(flag)
         await test_shutdown(flag)
         await test_arg_required(flag)
-        # FEA-01: proxies_down discrimination
-        await test_proxies_down_flag(flag)
+        # DEGRADED state (replaces the proxies_down flag)
+        await test_degraded_state(flag)
         # FEA-02: single refusal channel
         test_refusal_mapping()
         # P2 discrimination tests
@@ -1747,7 +1630,6 @@ async def main() -> int:
         test_redaction_config_env_names()
         test_redaction_cache()
         await test_usage_classification()
-        test_procmanager_usage_exemption()
         # FEA-12: genuinely untested scenarios
         await test_on_degraded_none(flag)
         await test_health_recovery(flag)
@@ -1756,8 +1638,6 @@ async def main() -> int:
         await test_stop_during_start(flag)
         await test_proxy_crash_restart(flag)
         await test_run_command_timeout()
-        await test_gateway_block_refusal(flag)
-        await test_save_failure_tolerance(flag)
         test_bash_n_scripts()
         test_entrypoint_no_mutation()
         test_exit_codes()

@@ -3,7 +3,7 @@
 # Image tags are the unit of release (see CHANGES.md). build/push stamp
 # $(IMAGE):$(VERSION) and alias $(IMAGE) (= :latest) for the dev compose.
 IMAGE ?= yvlasov/enterprise-jailbreak
-VERSION ?= v0.10.0
+VERSION ?= v0.11.0
 PLATFORM ?= linux/arm64
 
 help:

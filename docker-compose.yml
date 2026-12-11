@@ -34,8 +34,6 @@ services:
     devices:
       # snx-rs creates snx-tun, a TUN device — NET_ADMIN alone is not enough
       - /dev/net/tun
-    volumes:
-      - ./state:/var/lib/procwatch      # gateway cooldown state (gitignored)
     secrets:
       - checkpoint_vpn_password
       # - checkpoint_vpn_totp_secret   # unattended re-dial needs: auto_restart:true, TOTP seed, ARG_REQUIRED=false

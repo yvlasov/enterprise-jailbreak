@@ -3,27 +3,27 @@
 proc:
   name: checkpoint-vpn
 
-  # Idempotent teardown — runs before every start so the link always begins clean.
-  # Worst case: disconnect 10s + daemon bounce (SIGTERM grace 5s + SIGKILL)
-  # + settle + local cleanup — 40s keeps the margin.
+  # Pre-connect check (docs/state-machine.md §4): a no-op when the daemon is
+  # alive and no tunnel exists; otherwise the full disconnect procedure.
   reset:
-    command: "/opt/vpn/vpn-reset-checkpoint.sh"
-    timeout: 40
+    command: "/opt/vpn/vpn-reset-checkpoint.sh --if-dirty"
+    timeout: 15
 
   start:
     command: "/opt/vpn/vpn-start-checkpoint.sh"
     arg_env: "CHECKPOINT_VPN_OTP"
     arg_required: __ARG_REQUIRED__          # UI refuses to start with an empty arg
-    totp_secret_env: "CHECKPOINT_VPN_TOTP_SECRET"   # set it and re-dial goes unattended
-    timeout: 150              # the script now bails on a 45s silent gateway;
-                              # this is only the outer safety net
+    totp_secret_env: "CHECKPOINT_VPN_TOTP_SECRET"
+    timeout: 60               # script worst case: 15s OTP prompt + 2s + 15s
+                              # password prompt + 2s + 3s confirm + ~5s
+                              # disconnect on failure; this is the safety net
     ready_match: "Connected since"
 
+  # Disconnect procedure: 3s graceful disconnect, else SIGKILL + daemon
+  # restart, then local cleanup — ~5s worst case.
   stop:
     command: "/opt/vpn/vpn-stop-checkpoint.sh"
-    timeout: 40               # disconnect 10s + daemon bounce (TERM grace 5s,
-                              # SIGKILL, settle 4s) + local DNS teardown —
-                              # 25s truncated the bounce path (v0.9.3 field log)
+    timeout: 15
 
   # "the client says connected" is not "the tunnel is usable" — proxies wait for these.
   # The DNS proof is the health probe run DIRECTLY against the corporate
@@ -49,13 +49,11 @@ proc:
     # reloads dnsmasq so the resolvers follow the tunnel rather than the
     # connect script's timing.
     on_healthy: "/opt/vpn/dns-overlay.sh apply"
-    on_degraded: stop        # tear the tunnel down as soon as health fails
-    # Never re-dial on our own. The gateway's DDoS protection counts connection
-    # attempts per source IP, and an automatic reconnect loop is exactly the
-    # pattern it blocks. A dropped tunnel stops the proxies, resets the link,
-    # and waits for a human to POST /start.
+    # Miss 2: DEGRADED (proxies down). Miss 3: disconnect → FAILED(health).
+    on_degraded: stop
+    # Never re-dial on our own: every connect needs a fresh 2FA code from a
+    # human. A dropped tunnel ends in FAILED and waits for POST /start.
     auto_restart: false
-    auto_restart_backoff: 120
 
 # Started only while the VPN is RUNNING, stopped the moment it isn't.
 proxies:

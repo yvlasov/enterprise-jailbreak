@@ -14,9 +14,10 @@ from weakref import WeakSet
 
 from config import AppConfig, ProcConfig, ProxyConfig
 from gateway import (
+    CLASS_HEALTH,
     CLASS_LINK,
-    CLASS_USAGE,
-    GatewayBudget,
+    CLASS_LOST,
+    OtpGuard,
     classify_start_output,
 )
 
@@ -84,25 +85,16 @@ class LinkProbeDict(TypedDict):
 
 # ── command-result return-code constants ───────────────────────────────────────
 
-RC_GATEWAY_COOLDOWN = 75
 RC_OTP_REUSED = 76
 RC_TIMEOUT = -1
 
 
-def rc_to_http(rc: int, output: str, retry_after: float = 0.0) -> tuple[int, dict]:
-    """Single refusal channel (FEA-02): gateway-budget rc 75/76 become HTTP 429
-    with the same detail shape as the API pre-check; everything else stays a
-    normal 200 (ok:false when rc != 0). Lives here so it is testable without
-    importing the FastAPI app."""
-    if rc in (RC_GATEWAY_COOLDOWN, RC_OTP_REUSED):
-        return 429, {
-            "detail": {
-                "reason": "gateway_refused",
-                # Cooldown is a timer; OTP reuse means "wait for the next code".
-                "retry_after": (int(retry_after) + 1 if rc == RC_GATEWAY_COOLDOWN else None),
-                "message": output,
-            }
-        }
+def rc_to_http(rc: int, output: str) -> tuple[int, dict]:
+    """Single refusal channel: an OTP-reuse refusal (rc 76) becomes HTTP 409 —
+    "wait for the next code"; everything else stays a normal 200 (ok:false
+    when rc != 0). Lives here so it is testable without the FastAPI app."""
+    if rc == RC_OTP_REUSED:
+        return 409, {"detail": {"reason": "otp_reused", "message": output}}
     if rc == 0:
         return 200, {"ok": True, "returncode": 0, "output": output}
     return 200, {"ok": False, "returncode": rc, "output": output}
@@ -121,6 +113,15 @@ def is_noise(line: str) -> bool:
     if "ERROR:" in line:
         return False
     return bool(_NOISE_RE.search(line))
+
+
+def _last_line(result: CommandResult) -> str:
+    """The line that explains a failed dial: the last `ERROR:` line, else the
+    last non-empty one."""
+    lines = [ln.strip() for ln in (result.combined or "").splitlines() if ln.strip()]
+    errors = [ln for ln in lines if "ERROR:" in ln]
+    picked = errors[-1] if errors else (lines[-1] if lines else f"rc={result.returncode}")
+    return picked[:200]
 
 
 def strip_ansi(text: str) -> str:
@@ -222,6 +223,7 @@ class ManagerStatus:
     proxies: list[ProxyStatusDict]
     link_probes: list[LinkProbeDict]
     auto_restarts: int
+    last_error: Optional[str]
 
 
 async def _drain_stream(
@@ -762,14 +764,11 @@ class ProcManager:
         self._auto_restarts = 0
         self._auto_task: Optional[asyncio.Task] = None
         self._ttl_task: Optional[asyncio.Task] = None
-        # When the 2-miss proxy-stop fired and proxies haven't recovered.
-        self._proxies_down: bool = False
-        # Gateway contact budget — enforced state, because the corporate
-        # gateway rate-limits dial attempts and a restart must not wipe the
-        # cooldown. None when GATEWAY_STATE_FILE is unset (forti, stubs).
-        self.gateway: Optional[GatewayBudget] = (
-            GatewayBudget.from_env() if GatewayBudget.enabled() else None
-        )
+        # "class: message" of the failure that put us in FAILED (or tore a
+        # DEGRADED tunnel down); cleared by the next start and by stop.
+        self._last_error: Optional[str] = None
+        # None when OTP_REUSE_WINDOW is unset (forti, stubs).
+        self.otp_guard: Optional[OtpGuard] = OtpGuard.from_env()
         # Live output streaming — bounded so a long/flapping session cannot
         # grow it without limit (BUG-07). _live_seq counts appended lines
         # absolutely, so stream_live_output can skip dropped-front lines.
@@ -837,16 +836,23 @@ class ProcManager:
                 if self._state == State.STOPPING:
                     return CommandResult(0, "", "stop in progress", "stop in progress")
                 return CommandResult(0, "", "already running", "already running")
-            # CFG-07: enforce arg_required before budget or state churn.
-            # Pure check — no TOTP generation, no gateway budget, no state.
+            if self._state == State.DEGRADED:
+                msg = "connection is degraded — stop it first"
+                return CommandResult(1, "", msg, msg)
+            # CFG-07: enforce arg_required before any state churn.
+            # Pure check — no TOTP generation, no state.
             if self.cfg.start.arg_required and not arg and not self.cfg.start.totp_secret_env:
                 return CommandResult(2, "", "argument required (OTP)", "argument required (OTP)")
-            # Budget before state: a blocked dial must not churn RESETTING and
-            # must not consume the attempt the cooldown is protecting.
-            blocked = self._gateway_block(arg)
-            if blocked is not None:
-                return blocked
+            if arg and self.otp_guard and self.otp_guard.reused(arg):
+                msg = (
+                    "that code was already submitted on the previous attempt — "
+                    "OTP codes are single-use; a stale code becomes an "
+                    "authentication failure at the gateway and feeds account "
+                    "lockout. Wait for the next code."
+                )
+                return CommandResult(RC_OTP_REUSED, "", msg, msg)
             # claim the state inside the lock so a second /start can't race in
+            self._last_error = None
             self._set_state(State.RESETTING)
 
         self._live_reset()
@@ -908,10 +914,8 @@ class ProcManager:
         if resolved and self.cfg.start.arg_env:
             extra_env[self.cfg.start.arg_env] = resolved
 
-        if self.gateway:
-            self.gateway.note_dial_started()
-            if arg:
-                self.gateway.note_arg(arg)
+        if arg and self.otp_guard:
+            self.otp_guard.note(arg)
 
         result, live_proc = await _run_command(
             self.cfg.start.command,
@@ -939,13 +943,10 @@ class ProcManager:
                 dialed = True
 
         if not dialed:
-            self._record_dial_failure(result)
             abort = await self._abort_if_stopping(result)
             if abort:
                 return abort
-            await self._teardown_after_failure()
-            async with self._lock:
-                self._set_state(State.FAILED)
+            await self._fail(classify_start_output(result.combined), _last_line(result))
             return result
 
         # 4. wire the tunnel's DNS into dnsmasq, THEN verify the tunnel is
@@ -966,10 +967,7 @@ class ProcManager:
             if abort:
                 return abort
             self._live_append("[link] probes did not pass — tunnel is not usable\n")
-            self._record_failure_class(CLASS_LINK)
-            await self._teardown_after_failure()
-            async with self._lock:
-                self._set_state(State.FAILED)
+            await self._fail(CLASS_LINK, "link probes did not pass")
             # Overwrite the dial's rc-0 log so the UI's rc matches the FAILED
             # badge; keep the dial transcript for diagnosis.
             link_result = CommandResult(
@@ -998,8 +996,6 @@ class ProcManager:
         async with self._lock:
             self._last_health_ok = True
             self._mark_running()
-        if self.gateway:
-            self.gateway.note_success()
         self._live_append("[ok] tunnel up, proxies up\n")
         return result
 
@@ -1010,7 +1006,7 @@ class ProcManager:
             self._set_state(State.STOPPING)
             self._cancel_health_task()
             self._cancel_auto_restart()
-            self._proxies_down = False
+            self._last_error = None
 
         result = await self._teardown(log=True, zero_counters=True)
 
@@ -1038,7 +1034,8 @@ class ProcManager:
             last_health_check=self._last_health_check,
             last_health_ok=self._last_health_ok,
             consecutive_failures=self._consecutive_failures,
-            proxies_down=self._proxies_down,
+            # Kept for API compatibility: DEGRADED is exactly "proxies down".
+            proxies_down=self._state == State.DEGRADED,
             action_logs={
                 k: {
                     "action": v.action,
@@ -1050,61 +1047,24 @@ class ProcManager:
             proxies=self.proxies.status(),
             link_probes=list(self._link_probes),
             auto_restarts=self._auto_restarts,
+            last_error=self._last_error,
         )
 
     async def proxies_healthy(self) -> bool:
         return await self.proxies.all_listening()
 
-    # ── gateway budget ──────────────────────────────────────────────────────
+    # ── failure ─────────────────────────────────────────────────────────────
 
-    # Usage errors (operator typos) are exempt from cooldown via the generic
-    # `[usage]` marker → CLASS_USAGE in the gateway classifier — charging
-    # cooldown for them would punish the operator, not the gateway.
-
-    def gateway_blocked(self) -> float:
-        """Seconds until a dial is allowed; 0 when unbounded/no governor."""
-        return self.gateway.blocked_seconds() if self.gateway else 0.0
-
-    def _gateway_block(self, arg: Optional[str]) -> Optional[CommandResult]:
-        if not self.gateway:
-            return None
-        rem = self.gateway.blocked_seconds()
-        if rem > 0:
-            msg = (
-                f"gateway cooldown: next dial in {rem:.0f}s "
-                f"(last failure: {self.gateway.last_class or 'spacing'}) — "
-                "the corporate gateway rate-limits dial attempts; "
-                "wait it out, see GET /status -> gateway"
-            )
-            return CommandResult(RC_GATEWAY_COOLDOWN, "", msg, msg)
-        if arg and self.gateway.arg_reused(arg):
-            msg = (
-                "that code was already submitted on the previous attempt — "
-                "OTP codes are single-use; a stale code becomes an "
-                "authentication failure at the gateway and feeds account "
-                "lockout. Wait for the next code."
-            )
-            return CommandResult(RC_OTP_REUSED, "", msg, msg)
-        return None
-
-    def _record_dial_failure(self, result: CommandResult):
-        if not self.gateway:
-            return
-        text = result.combined or ""
-        klass = classify_start_output(text)
-        if klass == CLASS_USAGE:
-            return
-        self._record_failure_class(klass)
-
-    def _record_failure_class(self, klass: str):
-        if not self.gateway:
-            return
-        self.gateway.note_failure(klass)
-        rem = self.gateway.blocked_seconds()
-        extra = (
-            " — next start restarts the daemon locally first" if self.gateway.daemon_suspect else ""
-        )
-        self._live_append(f"[gateway] dial failed ({klass}); next dial in {rem:.0f}s{extra}\n")
+    async def _fail(self, klass: str, detail: str, *, reset: bool = False) -> None:
+        """Every failure ends the same way: the disconnect procedure, then
+        FAILED with last_error — never a re-dial (docs/state-machine.md §2).
+        A stop() that took over meanwhile wins: its STOPPED is not overwritten."""
+        self._last_error = f"{klass}: {detail}" if detail else klass
+        self._live_append(f"[failed] {self._last_error}\n")
+        await self._teardown(reset=reset, log=True)
+        async with self._lock:
+            if self._state != State.STOPPED:
+                self._set_state(State.FAILED)
 
     # ── internals ───────────────────────────────────────────────────────────
 
@@ -1193,9 +1153,6 @@ class ProcManager:
 
         return result
 
-    async def _teardown_after_failure(self):
-        await self._teardown(log=True)
-
     async def _kill_running_proc(self):
         if self._proc_drain and not self._proc_drain.done():
             self._proc_drain.cancel()
@@ -1217,7 +1174,7 @@ class ProcManager:
         self._started_at = time.time()
         self._consecutive_failures = 0
         self._auto_restarts = 0
-        self._proxies_down = False
+        self._last_error = None
         self._cancel_health_task()
         self._health_task = asyncio.create_task(self._health_loop())
 
@@ -1242,7 +1199,6 @@ class ProcManager:
             return
         self._cancel_health_task()
         self._cancel_auto_restart()
-        self._proxies_down = False
         if self._ttl_task and not self._ttl_task.done():
             self._ttl_task.cancel()
         await self.proxies.stop_all()
@@ -1264,17 +1220,16 @@ class ProcManager:
         if result.returncode != 0:
             logger.warning("on_healthy hook failed rc=%d", result.returncode)
 
-    async def _enter_degraded(self, reason: str):
-        """Tunnel is unusable — tear the proxies down before anything can use them."""
-        logger.warning("degraded: %s", reason)
-        self._set_state(State.DEGRADED)
-
+    async def _lose_tunnel(self, klass: str, reason: str):
+        """The tunnel is gone or unusable. on_degraded stop/reset runs the
+        disconnect procedure and ends in FAILED; none keeps the session in
+        DEGRADED with the proxies down."""
+        logger.warning("tunnel lost: %s", reason)
         action = self.cfg.health.on_degraded
-        if action == "stop":
-            await self._teardown(reset=False)
-        elif action == "reset" and self.cfg.reset:
-            await self._teardown(reset=True)
+        if action == "stop" or (action == "reset" and self.cfg.reset):
+            await self._fail(klass, reason, reset=action == "reset")
         else:
+            self._set_state(State.DEGRADED)
             await self.proxies.stop_all()
 
         self._schedule_auto_restart()
@@ -1299,7 +1254,7 @@ class ProcManager:
         async def _redial():
             logger.info("auto-restart #%d in %ds", self._auto_restarts, delay)
             await asyncio.sleep(delay)
-            if self._state != State.DEGRADED:
+            if self._state not in (State.DEGRADED, State.FAILED):
                 return
             async with self._lock:
                 self._set_state(State.STOPPED)
@@ -1318,7 +1273,7 @@ class ProcManager:
                     rc = self._running_proc.returncode
                     async with self._lock:
                         await self._kill_running_proc()
-                    await self._enter_degraded(f"VPN client exited rc={rc}")
+                    await self._lose_tunnel(CLASS_LOST, f"VPN client exited rc={rc}")
                     return
 
                 if cfg.session_ttl > 0 and self._started_at:
@@ -1345,7 +1300,6 @@ class ProcManager:
                     async with self._lock:
                         self._last_health_ok = True
                         self._consecutive_failures = 0
-                        self._proxies_down = False
                     if recovered:
                         # Health came back: reload DNS, then bring the proxies
                         # up again. They were stopped on the second consecutive miss.
@@ -1355,6 +1309,9 @@ class ProcManager:
                         )
                         await self._on_healthy_hook()
                         await self.proxies.start_all()
+                        async with self._lock:
+                            if self._state == State.DEGRADED:
+                                self._set_state(State.RUNNING)
                     continue
 
                 async with self._lock:
@@ -1366,9 +1323,11 @@ class ProcManager:
                     # a BUSY-but-healthy tunnel — UDP DNS queues behind rx
                     # bursts (100 KB–3.4 MB per 5 s) and blows the probe
                     # timeout while the data plane is fine. 3/3 remains the
-                    # real tunnel-loss degrade with full teardown.
-                    logger.info("health failing twice — stopping proxies until it recovers")
-                    self._proxies_down = True
+                    # real tunnel-loss threshold with full teardown.
+                    logger.info("health failing twice — DEGRADED, proxies down until it recovers")
+                    async with self._lock:
+                        if self._state == State.RUNNING:
+                            self._set_state(State.DEGRADED)
                     self._live_append("[health] failing — proxies stopped until it recovers\n")
                     await self.proxies.stop_all()
                 logger.warning(
@@ -1377,8 +1336,8 @@ class ProcManager:
                     cfg.consecutive_failures,
                 )
                 if self._consecutive_failures >= cfg.consecutive_failures:
-                    await self._enter_degraded(
-                        f"{self._consecutive_failures} consecutive health failures"
+                    await self._lose_tunnel(
+                        CLASS_HEALTH, f"{self._consecutive_failures} consecutive health failures"
                     )
                     return
 

@@ -1,6 +1,6 @@
 #!/bin/bash
 # MANUAL USE ONLY — like gateway-check.sh. This measures what the gateway
-# actually sees per operation, so the budget in ProcWatch is calibrated on
+# actually sees per operation, so claims about gateway contact rest on
 # facts instead of on the scripts' comments.
 #
 # It counts TCP SYNs from the container to the VPN gateway between marks.
@@ -23,11 +23,10 @@
 #     connection from the anti-DDoS counter's point of view)
 #   * after a FAILED dial, does the SYN flow continue while the container
 #     sits idle? (the stuck-daemon retry flood — nothing should keep
-#     contacting the gateway; the session-clear ladder kills it on the
-#     next start, but the measurement proves the phenomenon)
+#     contacting the gateway; the disconnect ladder kills the daemon on
+#     teardown, and the measurement proves it)
 #
-# Save the output to sandbox/gateway-contact-map.md and reconcile
-# GATEWAY_MIN_DIAL_INTERVAL against the observed ceiling (~4 dials/min).
+# Save the output to sandbox/gateway-contact-map.md.
 set -eu
 
 NAME="${NAME:?usage: NAME=<container> gateway-measure.sh start [secs] | mark <label> | report}"

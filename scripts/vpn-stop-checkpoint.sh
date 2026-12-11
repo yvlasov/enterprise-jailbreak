@@ -1,5 +1,3 @@
 #!/bin/bash
-# Stop performs a full local reset (idempotent). Session-clear + dns-overlay
-# is a subset of the reset ladder; delegating avoids divergence.
-set +e
+# Stop = the full disconnect procedure (docs/state-machine.md §3).
 exec /opt/vpn/vpn-reset-checkpoint.sh

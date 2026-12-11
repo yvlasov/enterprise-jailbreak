@@ -12,7 +12,7 @@ from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 from config import load_config
-from manager import ProcManager, State, rc_to_http
+from manager import CommandResult, ProcManager, State, rc_to_http
 
 logging.basicConfig(
     level=logging.INFO,
@@ -87,7 +87,7 @@ class StatusResponse(BaseModel):
     link_probes: list[dict]
     auto_restarts: int
     arg_required: bool
-    gateway: Optional[dict] = None
+    last_error: Optional[str] = None
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
@@ -161,23 +161,14 @@ def _build_status() -> StatusResponse:
         link_probes=st.link_probes,
         auto_restarts=st.auto_restarts,
         arg_required=cfg.proc.start.arg_required,
-        gateway=manager.gateway.snapshot() if manager.gateway else None,
+        last_error=st.last_error,
     )
 
 
-def _gateway_dial_guard() -> None:
-    """A dial inside the cooldown is what got the source IP blocked in the
-    first place — answer it at the API with a machine-readable retry_after."""
-    rem = manager.gateway_blocked()
-    if rem > 0:
-        raise HTTPException(
-            status_code=429,
-            detail={
-                "message": "gateway cooldown: the corporate gateway "
-                "rate-limits dial attempts per source IP",
-                "retry_after": int(rem) + 1,
-            },
-        )
+def _refuse_if_needed(result: CommandResult) -> None:
+    status_code, body = rc_to_http(result.returncode, result.combined)
+    if status_code != 200:
+        raise HTTPException(status_code=status_code, detail=body["detail"])
 
 
 # ── endpoints ────────────────────────────────────────────────────────────────
@@ -185,11 +176,8 @@ def _gateway_dial_guard() -> None:
 
 @app.post("/start", response_model=ActionResponse)
 async def start(request: Request):
-    _gateway_dial_guard()
     result = await manager.start(arg=await _parse_arg(request))
-    status_code, body = rc_to_http(result.returncode, result.combined, manager.gateway_blocked())
-    if status_code == 429:
-        raise HTTPException(status_code=429, detail=body["detail"])
+    _refuse_if_needed(result)
     return ActionResponse(
         ok=result.returncode == 0,
         returncode=result.returncode,
@@ -209,11 +197,8 @@ async def stop():
 
 @app.post("/restart", response_model=ActionResponse)
 async def restart(request: Request):
-    _gateway_dial_guard()
     result = await manager.restart(arg=await _parse_arg(request))
-    status_code, body = rc_to_http(result.returncode, result.combined, manager.gateway_blocked())
-    if status_code == 429:
-        raise HTTPException(status_code=429, detail=body["detail"])
+    _refuse_if_needed(result)
     return ActionResponse(
         ok=result.returncode == 0,
         returncode=result.returncode,

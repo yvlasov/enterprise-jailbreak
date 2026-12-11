@@ -30,14 +30,16 @@ proc snx_output {} {
 
 proc die {msg} {
     global debug
-    # End the local snxctl too — its socket to the daemon is useless now.
-    # What the daemon does AFTER that is exactly why the gateway budget and
-    # the session-clear ladder exist: a stuck daemon can keep retrying the
-    # connect against the gateway long after this script is gone, and the
-    # next start kills it locally before it can feed the anti-DDoS counter.
+    # End the local snxctl, then end whatever the daemon is still holding or
+    # still trying: a half-open session left behind is what makes the next
+    # attempt fail. The ladder disconnects in 3s or kills and restarts the
+    # daemon, so the next human connect starts against a ready daemon.
     catch {close}
     catch {wait}
     puts stderr "ERROR: $msg"
+    puts "disconnecting after the failed attempt..."
+    catch {exec sh -c {/opt/vpn/checkpoint-session-clear.sh 2>&1 || true}} clear_out
+    puts $clear_out
     # The daemon log is not echoed here: it is long, mostly tracing, and the UI
     # is not the place for it. Read it directly when needed:
     #   docker exec <container> cat /run/snx-daemon.log
@@ -59,21 +61,11 @@ if {![info exists env(CHECKPOINT_VPN_PASSWORD)] || $env(CHECKPOINT_VPN_PASSWORD)
 set otp      $env(CHECKPOINT_VPN_OTP)
 set password $env(CHECKPOINT_VPN_PASSWORD)
 
-# Phased timeouts, not one 150s umbrella. The Indeed OTP is valid for
-# roughly 30-60s: sitting until 150s waiting for a prompt that never comes
-# burns the code, and the same code on the next click becomes an
-# AUTHENTICATION FAILURE — which trips account lockout, worse than the
-# rate limit. 45s of gateway silence is treated as a block, not as patience.
-set timeout  45
+# Phased timeouts (docs/state-machine.md §4). A prompt that has not come
+# within 15s is not coming, and the OTP is only valid for ~30-60s anyway.
+# One connect per /start, no retry: every attempt needs a fresh 2FA code.
+set timeout  15
 
-# One connect per /start, plus a disconnect if the daemon is already live
-# (exact cost unmeasured). No pre-flight probe, no retry: the gateway's
-# DDoS protection counts connection attempts
-# (~4 dials/min observed ceiling), and automated probing is what gets a
-# source IP blocked. Pacing — minimum dial spacing, escalating cooldown
-# after failures, the OTP reuse guard — is enforced by ProcWatch's gateway
-# budget BEFORE this script ever runs. /opt/vpn/gateway-check.sh and
-# /opt/vpn/gateway-measure.sh exist for manual use only.
 puts "connecting to CheckPoint gateway..."
 if {$debug} { puts "debug: snx-rs log level [expr {[info exists env(CHECKPOINT_VPN_LOG_LEVEL)] ? $env(CHECKPOINT_VPN_LOG_LEVEL) : "info"}]" }
 spawn snxctl connect
@@ -84,9 +76,9 @@ expect {
     -re "OTP from your Indeed app:" {}
     -re "(?i)otp.*:\[ \]*$"        {}
     -re "Cannot read reply from the service" {
-        die "\[ipc\] the daemon is not answering snxctl — it is wedged mid-attempt; the next start restarts it locally"
+        die "\[ipc\] the daemon is not answering snxctl — it is wedged; restarting it"
     }
-    timeout { die "\[noanswer\] gateway sent nothing for 45s — it is silent or rate-limiting us" }
+    timeout { die "\[noanswer\] no OTP prompt within 15s — the gateway did not answer" }
     eof     { die "\[client\] snxctl exited before the OTP prompt" }
 }
 # Answer at human pace. Replying to the multi-factor challenges instantly makes
@@ -115,17 +107,18 @@ if {![info exists skip_password]} {
     log_user 1
     puts "password sent"
 
-    # Fail fast on a rejection instead of sitting until the timeout.
-    set timeout 30
+    # A working session confirms right away; one that has not confirmed in
+    # 3s does not confirm at all (field experience). Fail fast and disconnect.
+    set timeout 3
     expect {
         "Connected since:"            {}
         -re "Cannot read reply from the service" {
-            die "\[ipc\] the daemon stopped answering during finalisation — it will be restarted locally"
+            die "\[ipc\] the daemon stopped answering during finalisation — restarting it"
         }
         -re "(?i)(authentication|login) failed" { die "\[auth\] gateway rejected the credentials" }
         -re "(?i)access denied"       { die "\[auth\] gateway denied access" }
         -re "(?i)^error"              { die "\[client\] snxctl reported an error" }
-        timeout { die "\[noanswer\] timed out waiting for connection confirmation — the gateway never finalised the session" }
+        timeout { die "\[noanswer\] no connection confirmation within 3s of the password — the session will not come up" }
         eof     { die "\[client\] snxctl exited without confirming the connection" }
     }
     # ready_match — the only line ProcWatch looks for.

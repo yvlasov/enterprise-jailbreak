@@ -55,8 +55,10 @@ check "password secret mounted as a file" \
     "$(docker exec "$NAME" test -f /run/secrets/checkpoint_vpn_password >/dev/null 2>&1 && echo 1 || echo 0)"
 check "no unbound-variable/traceback in boot log" \
     "$([ "$(docker logs "$NAME" 2>&1 | grep -c 'unbound variable\|Traceback')" -eq 0 ] && echo 1 || echo 0)"
-check "/status carries proxies_down (FEA-01 API wiring)" \
-    "$(curl -s --max-time 5 "http://localhost:${API_PORT}/status" | python3 -c 'import json,sys; print(1 if "proxies_down" in json.load(sys.stdin) else 0)' 2>/dev/null || echo 0)"
+check "/status carries proxies_down + last_error (API wiring)" \
+    "$(curl -s --max-time 5 "http://localhost:${API_PORT}/status" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(1 if "proxies_down" in d and "last_error" in d and "gateway" not in d else 0)' 2>/dev/null || echo 0)"
+check "OTP reuse guard enabled for checkpoint" \
+    "$(docker exec "$NAME" sh -c 'tr "\0" "\n" < /proc/$(pgrep -f "python main.py" | head -1)/environ | grep -q "^OTP_REUSE_WINDOW=90$"' >/dev/null 2>&1 && echo 1 || echo 0)"
 check "state STOPPED — no dial happened" \
     "$([ "$(curl -s --max-time 5 "http://localhost:${API_PORT}/status" | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"])' 2>/dev/null)" = "STOPPED" ] && echo 1 || echo 0)"
 

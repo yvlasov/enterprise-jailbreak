@@ -104,11 +104,9 @@ CONF
     # by hand, with zero gateway contact and without wiping anything else.
     /opt/vpn/snx-daemon.sh start
 
-    # Gateway contact budget. Persisted under /var/lib/procwatch: the operator
-    # recovery for a stuck daemon is `docker compose restart`, and that must
-    # NOT also wipe the cooldown protecting the source IP from a deeper block.
-    # Set GATEWAY_STATE_FILE='' to disable the governor entirely.
-    export GATEWAY_STATE_FILE="${GATEWAY_STATE_FILE-/var/lib/procwatch/state.json}"
+    # OTP reuse guard: a code already submitted is refused (HTTP 409) for this
+    # many seconds — a resent code is an auth failure that feeds account lockout.
+    export OTP_REUSE_WINDOW="${OTP_REUSE_WINDOW:-90}"
     ;;
 
   forticlient)

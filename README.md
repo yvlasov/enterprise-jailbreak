@@ -54,16 +54,13 @@ Consequences for how this image behaves:
 
 - **Nothing retries automatically.** `auto_restart` is off in both templates. A
   dropped tunnel tears down locally and waits for a human.
-- **Dial attempts are paced as enforced state.** ProcWatch's gateway budget
-  keeps at least `GATEWAY_MIN_DIAL_INTERVAL` (default 15s — the observed 4
-  dials/min ceiling) between dials and escalates a cooldown after failed ones.
-  The state is persisted to a bind-mounted volume, so the `docker compose
-  restart` used to clear a stuck daemon cannot wipe a running cooldown.
-  `POST /start` inside the cooldown is refused with HTTP 429 and the UI shows
-  a countdown.
+- **Every dial needs a human with a fresh OTP.** That is the pacing: there are
+  no dial cooldowns or spacing timers. A failed dial ends in FAILED with
+  `last_error` on `/status` and the daemon reset, ready for the next attempt.
 - **A single OTP answers a single challenge.** Resubmitting the same code
-  inside its validity window is refused locally (HTTP 429, manager rc 76) before it
-  can become a failed authentication against the account.
+  inside `OTP_REUSE_WINDOW` (CheckPoint default 90 s) is refused locally
+  (HTTP 409, manager rc 76) before it can become a failed authentication
+  against the account.
 - **No automatic pre-flight probes.** No reachability check runs before
   a dial; the only gateway contact is the single connection you asked for
   (plus a disconnect if the daemon is already live — exact cost unmeasured).
@@ -117,43 +114,37 @@ Two details make these recognisable rather than mysterious:
 The fix is to stop, not to change something. Wait at least 30 minutes, then
 make a single attempt. If it succeeds, keep subsequent attempts spaced.
 
-### Stuck daemons and the session-clear ladder
+### Stuck daemons and the disconnect ladder
 
 A failed dial can leave the snx-rs daemon wedged: `snxctl` then answers
 "Cannot read reply from the service", and a daemon stuck inside a connect
-retry keeps contacting the gateway minutes after every client script gave
-up. Restarting the container clears it, but at full cost: runtime state,
-the cooldown, everything. The image has a narrower tool now — every session
-teardown (reset before a dial, stop, degrade) runs one ladder:
+retry keeps contacting the gateway after every client script gave up.
+Every CheckPoint teardown (stop, failed dial, lost tunnel) runs one ladder
+(`checkpoint-session-clear.sh`), with no fixed sleeps:
 
-1. best-effort `snxctl disconnect` (10s) — releases the gateway session
+1. `snxctl disconnect`, given **3 s** — releases the gateway session
    properly when the daemon is responsive;
-2. no reply ⇒ `/opt/vpn/snx-daemon.sh restart` — kills and relaunches the
-   daemon locally. Zero gateway contact, and it cuts off the background
-   retry flood.
+2. no answer in 3 s, or "Cannot read reply" ⇒ SIGKILL the daemon, remove
+   its lock, relaunch it (`snx-daemon.sh restart`) and verify it is alive.
+   Zero gateway contact, and it cuts off the background retry flood.
 
-The gateway budget treats an IPC failure as what it is — a LOCAL problem.
-A flat pacing cooldown (`GATEWAY_IPC_COOLDOWN`, default 30 s) is charged —
-no escalation, no fail_count — and `daemon_suspect` is set,
-surfaced in `/status` and the UI, so the next Start is understood to include
-a daemon bounce. The dial scripts also fail in classes — `ERROR: [ipc]`,
-`[auth]`, `[noanswer]`, `[link]`, `[client]` — and the class decides the cooldown: auth gets a
-flat penalty (account lockout risk), gateway silence, link and client get
-exponential backoff (looks like a block), IPC gets a flat cooldown (no
-escalation, no fail_count).
+The ladder always ends with a live daemon, ready for the next Start; if the
+daemon cannot be started the script exits 1 and the failure is logged. The
+pre-dial reset runs with `--if-dirty`: a live daemon with no `snx-tun`
+device needs nothing, so a clean start costs no disconnect at all.
 
-**Observed gateway etiquette (operator, 2026-11):** after a wedge, the
-FIRST dial commonly authenticates fully and then stalls at ~90 % of
-finalisation — snx-rs stops answering (`ERROR: [ipc]`), while the session
-appears to be provisioning asynchronously on the gateway (or the previous
-half-session has not been released yet). ONE retry with a fresh code then
-succeeds. `GATEWAY_IPC_COOLDOWN` (flat 30 s) is tuned for exactly this: it
-is the gap the gateway needs, not a punishment. Do not read the first `[ipc]`
-failure as corruption — wait for the countdown, dial once more, stop there.
+The dial script waits **3 s** after sending the password for
+`Connected since:`. In practice a session that works comes up immediately;
+a delayed one fails anyway, so the script gives up, disconnects, and
+reports `ERROR: [noanswer]`. Failure classes — `[ipc]`, `[auth]`,
+`[noanswer]`, `[link]`, `[client]`, plus `health` and `lost` from the
+manager — end up in `last_error` on `/status` and in the UI. Since 2FA is
+required, nothing is retried automatically. The full state matrix is in
+[`docs/state-machine.md`](docs/state-machine.md).
 
-Measure what the gateway actually sees per verb — before changing any
-budget number — with `tools/gateway-measure.sh` (manual, host side):
-`start`, `mark` around operations you perform by hand, `report`.
+Measure what the gateway actually sees per verb with
+`tools/gateway-measure.sh` (manual, host side): `start`, `mark` around
+operations you perform by hand, `report`.
 
 ## Tunnel-gated proxies
 
@@ -163,35 +154,35 @@ They exist only in the `RUNNING` state:
 ```
    /start(otp)      reset done       ready_match      probes pass
 STOPPED ──► RESETTING ──► STARTING ──► LINKING ──► RUNNING
-   ▲            ▲                          │            │
-   │            │                          │ timeout    │ 2 misses → proxies stop
-   │  /stop     │                          │            │ (state stays RUNNING)
-   │            │                          │            │ 3 misses
-   │            │                          ▼            ▼
-   └────────────┴──────────────────────  FAILED   DEGRADED
-                                              │
-                                              │ on_degraded (stop/reset)
-                                              ▼
-                                          proxies DOWN
+   ▲                          │            │        ▲   │ 2 misses:
+   │                          │ fail       │ fail   │ok │ proxies stop
+   │ /stop                    ▼            ▼        │   ▼
+   └─────────────────────── FAILED ◄─────────────── DEGRADED
+                         (last_error)   3rd miss or client exit:
+                                        teardown (on_degraded)
 ```
+
+Full matrix: [`docs/state-machine.md`](docs/state-machine.md).
 
 - **RESETTING** — `vpn-reset-<type>.sh` runs before *every* start: FortiClient
   kills leftover daemons (`pkill` on `openfortivpn`/`pppd`), removes the tunnel
   device, flushes its routes, restores `/etc/resolv.conf`, clears the DNS
-  overlay and stale pid files. CheckPoint runs a session-clear ladder — best
-  effort `snxctl disconnect` (10 s), and when the daemon does not answer a
-  local bounce (`snx-daemon.sh restart`) — then removes the tunnel device,
-  flushes routes, restores `/etc/resolv.conf`, clears the DNS overlay and
-  stale pid files. Idempotent.
+  overlay and stale pid files. CheckPoint runs with `--if-dirty`: a no-op when
+  the daemon is alive and no `snx-tun` exists; otherwise the disconnect ladder
+  (above), then removes the tunnel device, flushes routes, restores
+  `/etc/resolv.conf`, clears the DNS overlay and stale pid files. Idempotent.
 - **LINKING** — the tunnel device existing is not the same as the tunnel working.
   Proxies wait until every `ready_probes` entry passes: device, routes, ping,
   and (FortiClient only, when `FORTI_VPN_DNS_PROBE` is set) internal DNS resolution.
 - **RUNNING → DEGRADED** — after **2** consecutive health misses the proxies
-  stop (state stays `RUNNING`). After `consecutive_failures` misses (shipped
-  templates: **3**) the state becomes `DEGRADED` and `on_degraded` runs
-  (templates ship `stop`, which tears down the tunnel). Proxies are always
-  started fresh, never resumed: Dante binds its external interface once at
-  startup, so a redial that recreates the device needs a restart.
+  stop and the state becomes `DEGRADED` (`proxies_down` is true). Health OK
+  again → proxies restart fresh → `RUNNING`. At `consecutive_failures` misses
+  (shipped templates: **3**), or when the client process exits, `on_degraded`
+  runs (templates ship `stop`): the tunnel is torn down and the state becomes
+  `FAILED` with `last_error`. With `on_degraded: none` it stays `DEGRADED`.
+  Start is refused while `DEGRADED` — stop first. Proxies are always started
+  fresh, never resumed: Dante binds its external interface once at startup,
+  so a redial that recreates the device needs a restart.
 
 ## Diagnostics
 
@@ -233,13 +224,13 @@ enterprise-jailbreak/
 ├── procwatch/                       # ProcWatch — VPN process watchdog (API + web UI)
 │   ├── main.py                      # FastAPI app + endpoints
 │   ├── manager.py                   # state machine, health loop, subprocess mgmt
-│   ├── gateway.py                   # dial-contact budget (CheckPoint)
+│   ├── gateway.py                   # failure classes + OTP reuse guard
 │   ├── config.py                    # Pydantic config model + loader
 │   └── templates/
 │       └── index.html               # dark web UI
 ├── tests/                           # see tests/README.md
 │   ├── smoke.py                     # state machine, no Docker
-│   ├── gateway.py                   # budget unit tests, no Docker
+│   ├── gateway.py                   # classify/OTP-guard unit tests, no Docker
 │   ├── e2e.sh                       # real image, stub tunnel
 │   ├── ladder.sh                    # reset ladder, needs Docker
 │   ├── fixtures/
@@ -257,7 +248,7 @@ enterprise-jailbreak/
 │   ├── dns-probe.sh                 # multi-round DNS health probe
 │   ├── gateway-check.sh             # in-image: manual TCP reachability check
 │   ├── snx-daemon.sh                # snx-rs daemon lifecycle wrapper
-│   ├── checkpoint-session-clear.sh  # quiet session release
+│   ├── checkpoint-session-clear.sh  # 3 s disconnect, else kill + relaunch daemon
 │   ├── tunnel-diagnose.sh           # in-container: tunnel diagnostics (run/summary)
 │   └── proxy-run.sh                 # proxy supervisor loop (TERM/INT forwarding)
 └── tools/
@@ -443,10 +434,10 @@ Web UI and API at `http://localhost:8080`.
 
 | Method | Path | Success | Error codes | Notes |
 |---|---|---|---|---|
-| POST | `/start` | `200 ok` | `400` (bad JSON), `429` (gateway_refused — rc 75 cooldown / rc 76 OTP reuse) | Accepts bare token, form-urlencoded, or JSON `{"arg": "..."}` |
+| POST | `/start` | `200 ok` | `400` (bad JSON), `409` (rc 76 — OTP reused) | Accepts bare token, form-urlencoded, or JSON `{"arg": "..."}`. Refused (rc 1) while `DEGRADED` |
 | POST | `/stop` | `200 ok` | — | Stops proxies, runs stop command, kills client |
-| POST | `/restart` | `200 ok` | `429` (gateway_refused — rc 75 / rc 76) | Stop then start |
-| GET | `/status` | `200` JSON | — | Fields: `state`, `uptime`, `ttl_remaining`, `last_health_check_ago`, `last_health_ok`, `consecutive_failures`, `proxies_down`, `action_logs`, `proxies[]`, `link_probes[]`, `auto_restarts`, `arg_required`, `gateway` |
+| POST | `/restart` | `200 ok` | `409` (rc 76 — OTP reused) | Stop then start |
+| GET | `/status` | `200` JSON | — | Fields: `state`, `uptime`, `ttl_remaining`, `last_health_check_ago`, `last_health_ok`, `consecutive_failures`, `proxies_down` (= `DEGRADED`), `last_error`, `action_logs`, `proxies[]`, `link_probes[]`, `auto_restarts`, `arg_required` |
 | GET | `/health` | `200` JSON | `503` | Readiness: RUNNING + both proxies listening |
 | GET | `/alive` | `200` JSON | — | Liveness: ProcWatch is serving |
 | GET | `/proxies` | `200` JSON | — | Proxy state, restarts, last error |

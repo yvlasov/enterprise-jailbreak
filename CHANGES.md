@@ -3,6 +3,38 @@
 Image tags are the unit of release; dev compose tracks `:latest` (`make build`
 stamps `$(VERSION)` alongside `:latest`).
 
+## v0.11.0 — simplified CheckPoint control and state machine (2026-12-11)
+
+Breaking: `/status` drops `gateway` and gains `last_error`; refusals are
+HTTP 409 (was 429); `GATEWAY_*` env vars and the `./state` volume are no
+longer used.
+
+The gateway dial budget was more machinery than the facts justified: every
+dial needs a human with a fresh OTP, so the human is the pacing. The state
+model is now written down as a matrix in `docs/state-machine.md`.
+
+- **Removed the gateway budget**: dial spacing, class-driven and escalating
+  cooldowns, jitter, `daemon_suspect`, the persisted `state.json` (and the
+  `./state` compose volume), all `GATEWAY_*` env vars, rc 75 and HTTP 429.
+  `/status` no longer carries `gateway`.
+- **Kept the OTP-reuse guard**, now in memory only: `OTP_REUSE_WINDOW`
+  (entrypoint default 90 s for CheckPoint). A reused code → rc 76 → HTTP 409.
+- **Disconnect ladder** (`checkpoint-session-clear.sh`): `snxctl disconnect`
+  gets 3 s; on timeout or "Cannot read reply" the daemon is SIGKILLed, its
+  lock removed, and it is relaunched and verified alive. No fixed sleeps,
+  no TERM grace. Exit 1 when the daemon cannot be started.
+  `snx-daemon.sh` polls for up/down instead of sleeping.
+- **Pre-dial reset `--if-dirty`**: no-op when the daemon is alive and no
+  `snx-tun` exists.
+- **Dial script**: 3 s window after the password for `Connected since:` (a
+  session that works comes up immediately); any failure disconnects before
+  exiting. Prompt timeouts 15 s; the 2 s human-pace pause is kept.
+- **States**: 2 health misses → `DEGRADED` (proxies down; `proxies_down`
+  is now derived from it); recovery → `RUNNING`; 3rd miss or client exit →
+  teardown → `FAILED`. Start is refused while `DEGRADED`. New `last_error`
+  on `/status` and in the UI for every failure path; a concurrent stop
+  always wins over a failure.
+
 ## v0.10.0 — backlog audit: lifecycle races, config surface, hardening, docs (2026-11-22)
 
 Backlog audit fixes (committed and git-tagged; image build pending):

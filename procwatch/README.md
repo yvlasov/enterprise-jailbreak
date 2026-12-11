@@ -9,7 +9,7 @@ process, plus any number of proxies whose lifetime is bound to it.
 procwatch/
 ├── main.py           # FastAPI app + endpoints
 ├── manager.py        # state machine, health loop, subprocess management
-├── gateway.py        # dial-contact budget (CheckPoint corporate gateways)
+├── gateway.py        # dial failure classes + OTP reuse guard
 ├── config.py         # Pydantic config model + loader
 ├── templates/
 │   └── index.html    # dark web UI (vanilla JS, no build step)
@@ -40,46 +40,44 @@ is accepting connections. `/alive` is liveness, for the container healthcheck.
 ## States
 
 ```
-STOPPED → RESETTING → STARTING → LINKING → RUNNING → DEGRADED
+STOPPED → RESETTING → STARTING → LINKING → RUNNING ⇄ DEGRADED
                            ↓          ↓                   ↓
-                        FAILED     FAILED         proxies stopped,
-                                                  on_degraded runs
+                        FAILED     FAILED     3rd miss / client exit:
+                                              teardown → FAILED
 ```
+
+The full matrix (states × events) is in
+[`../docs/state-machine.md`](../docs/state-machine.md).
 
 - `RESETTING` — the optional `reset` command, run before every start so the
   managed resource always begins from a known state.
 - `LINKING` — `ready_match` fired, but the proxies wait here until every
   `link.ready_probes` entry exits 0. Timing out means `FAILED`.
 - `RUNNING → DEGRADED` — after **2** consecutive health misses the proxies
-  stop (state stays `RUNNING`). After `consecutive_failures` misses (shipped
-  templates: **3**) the state becomes `DEGRADED` and `on_degraded` runs
-  (templates ship `stop`, which tears down the tunnel).
+  stop and the state becomes `DEGRADED`. At `consecutive_failures` misses
+  (shipped templates: **3**), or when the client process exits, `on_degraded`
+  runs; with `stop`/`reset` the tunnel is torn down and the state becomes
+  `FAILED`. With `none` it stays `DEGRADED`. `start()` is refused (rc 1)
+  while `DEGRADED`.
+- `FAILED` — every failure path sets `last_error` (`<class>: <detail>`);
+  start, stop and reaching `RUNNING` clear it. A concurrent stop wins:
+  a failure never overwrites `STOPPED`.
 - `STOPPING` — transient state while the stop ladder runs.
 
 ### Recovery: health OK after DEGRADED
 
 When health turns OK again after being degraded, the `on_healthy` hook runs
-(reloads dnsmasq), then proxies are restarted. They are always started fresh,
-never resumed.
+(reloads dnsmasq), then proxies are restarted and the state returns to
+`RUNNING`. Proxies are always started fresh, never resumed.
 
-## Gateway budget (CheckPoint)
+## OTP reuse guard
 
-When `GATEWAY_STATE_FILE` is set, dial attempts are paced as enforced state,
-persisted to a bind-mounted volume so a `docker compose restart` cannot wipe
-a running cooldown. Class-driven:
-
-| Class | Behavior | Default |
-|---|---|---|
-| `ipc` | Local daemon bounce — flat cooldown, no escalation | 30 s |
-| `auth` | Account lockout risk — flat double-base | 120 s |
-| `noanswer` | Rate-limit block appearance — exponential | 60 s → ×2 → 900 s |
-| `link` | Tunnel death — exponential | 60 s → ×2 → 900 s |
-| `client` | Unknown failure — exponential | 60 s → ×2 → 900 s |
-
-`POST /start|/restart` inside cooldown → HTTP 429 + `retry_after`; `/status`
-gains `gateway` with the budget snapshot; the UI disables Start/Restart with
-a live countdown. OTP reuse inside `GATEWAY_OTP_REUSE_WINDOW` (default 90 s)
-is refused with `rc 76`.
+`gateway.py` classifies dial failures (`ipc`, `auth`, `noanswer`, `link`,
+`client`; the manager adds `health`, `lost`) and holds `OtpGuard`. When
+`OTP_REUSE_WINDOW` (seconds) is set — the entrypoint sets 90 for
+CheckPoint — an OTP already submitted inside the window is refused before
+dialing: `rc 76` → HTTP 409. Only a hash of the code is kept, in memory.
+There is no dial pacing or cooldown: every dial requires a fresh OTP.
 
 ## Config reference
 

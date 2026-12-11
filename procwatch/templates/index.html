@@ -293,8 +293,8 @@
     gap: 8px;
   }
 
-  /* one line for the gateway budget: countdown + what it is doing about it */
-  .gw-note {
+  /* why the last attempt failed (FAILED state's last_error) */
+  .err-note {
     display: none;
     font-size: 11.5px;
     color: #f59e0b;
@@ -602,8 +602,7 @@
         <span class="btn-label">Restart</span>
       </button>
     </div>
-    <div class="gw-note" id="gwNote"></div>
-    <div id="gwDetail" style="display:none; padding: 6px 24px; font-family: var(--mono); font-size: 10.5px; color: var(--text-muted); border-bottom: 1px solid var(--border);"></div>
+    <div class="err-note" id="errNote"></div>
   </div>
 
   <div id="liveSection" style="display:none">
@@ -629,8 +628,6 @@ let openAccordions = new Set();
 let lastData = null;
 let argRequired = false;
 let liveSource = null;
-let gw = null;          // last /status gateway snapshot, or null
-let gwAt = 0;           // when it was fetched (local clock)
 
 // ── live output stream ────────────────────────────────────────────────────────
 
@@ -707,9 +704,9 @@ document.getElementById('argInput').addEventListener('keydown', (e) => {
 function render(data) {
   lastData = data;
   argRequired = !!data.arg_required;
-  gw = data.gateway || null;
-  gwAt = Date.now();
-  renderGateway();
+  const errNote = document.getElementById('errNote');
+  errNote.textContent = data.last_error ? 'last failure — ' + data.last_error : '';
+  errNote.style.display = data.last_error ? 'block' : 'none';
 
   const argInput = document.getElementById('argInput');
   argInput.placeholder = argRequired
@@ -752,9 +749,9 @@ function render(data) {
   failEl.textContent = data.consecutive_failures || 0;
   failEl.className = 'metric-value ' + (data.consecutive_failures > 0 ? 'warn' : 'muted');
 
-  // proxies_down badge note
+  // DEGRADED = health failing, proxies down until it recovers
   const pdNote = document.getElementById('proxiesDownNote');
-  pdNote.style.display = (data.proxies_down && data.state === 'RUNNING') ? 'block' : 'none';
+  pdNote.style.display = data.state === 'DEGRADED' ? 'block' : 'none';
 
   renderProxies(data.proxies || []);
   renderLinkProbes(data.link_probes || []);
@@ -762,46 +759,6 @@ function render(data) {
   // accordions
   renderLogs(data.action_logs);
 }
-
-// Gateway budget display. Between polls the countdown is driven by the local
-// clock, so the number never jumps in 5s steps while you watch it.
-function renderGateway() {
-  const note = document.getElementById('gwNote');
-  const btnStart = document.getElementById('btnStart');
-  const btnRestart = document.getElementById('btnRestart');
-  const detail = document.getElementById('gwDetail');
-  if (!gw) { note.style.display = 'none'; detail.style.display = 'none'; return; }
-
-  // Compact detail line: fail_count, last_class, daemon_suspect, min_dial_interval
-  const parts = [];
-  if (gw.fail_count) parts.push(`fails:${gw.fail_count}`);
-  if (gw.last_class) parts.push(gw.last_class);
-  if (gw.daemon_suspect) parts.push('suspect');
-  if (gw.min_dial_interval) parts.push(`interval:${gw.min_dial_interval}s`);
-  detail.textContent = parts.length ? parts.join(' · ') : '';
-  detail.style.display = parts.length ? 'block' : 'none';
-
-  const rem = Math.max(0, gw.blocked_for - (Date.now() - gwAt) / 1000);
-  const blocked = rem > 0.5;
-  let text = '';
-  if (blocked) text = `gateway cooldown — dial available in ${Math.ceil(rem)}s`
-    + ` (last failure: ${gw.last_class}); repeating dials digs the block deeper`;
-  if (gw.daemon_suspect) text += (text ? ' · ' : '')
-    + 'daemon stuck — next start restarts it locally, without gateway contact. '
-    + 'Known pattern here: the FIRST dial after a stall often dies at ~90% '
-    + 'while the gateway provisions the session — one retry with a fresh code succeeds.';
-  note.textContent = text;
-  note.style.display = text ? 'block' : 'none';
-  if (blocked) {
-    btnStart.disabled = true;
-    btnRestart.disabled = true;
-  } else if (!btnStart.classList.contains('loading')
-             && !btnRestart.classList.contains('loading')) {
-    btnStart.disabled = false;
-    btnRestart.disabled = false;
-  }
-}
-setInterval(renderGateway, 1000);
 
 function renderProxies(proxies) {
   const strip = document.getElementById('proxyStrip');
@@ -927,7 +884,6 @@ async function doAction(action) {
   btn.disabled = true;
   btn.classList.add('loading');
 
-  let gwBlocked = false;
   try {
     if (action === 'start' || action === 'restart') startLiveStream();
 
@@ -938,10 +894,9 @@ async function doAction(action) {
       body,
     });
     const data = await res.json();
-    if (res.status === 429) {
-      gwBlocked = true;
+    if (res.status === 409) {
       const d = (data && typeof data.detail === 'object') ? data.detail : {};
-      toast(`gateway cooldown — next dial in ${d.retry_after || '?'}s`, 'err', 9000);
+      toast(d.message || 'that code was already used — wait for the next one', 'err', 9000);
     } else {
       // Neutralise no-op responses (already running / stop in progress):
       // rc 0 + ok:true would otherwise toast "start ✓" / "stop ✓".
@@ -960,8 +915,7 @@ async function doAction(action) {
     toast(action + ' failed: ' + e.message, 'err');
   } finally {
     btn.classList.remove('loading');
-    // Let renderGateway own the disabled state during cooldown.
-    if (!gwBlocked) btn.disabled = false;
+    btn.disabled = false;
   }
 }
 

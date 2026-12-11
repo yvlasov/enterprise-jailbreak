@@ -91,7 +91,9 @@ section "degrade: losing the tunnel takes the proxies with it"
 curl -s -X POST "http://localhost:${API_PORT}/start" >/dev/null
 wait_state RUNNING 20 >/dev/null
 docker exec "$NAME" pkill -f "sleep 3600" >/dev/null 2>&1
-check "went DEGRADED" "$(wait_state DEGRADED 40 && echo 1 || echo 0)"
+check "went FAILED (tunnel lost → disconnect)" "$(wait_state FAILED 40 && echo 1 || echo 0)"
+check "/status last_error names the loss" \
+    "$(curl -s "http://localhost:${API_PORT}/status" | python3 -c 'import json,sys; print(1 if (json.load(sys.stdin).get("last_error") or "").startswith("lost") else 0)' 2>/dev/null || echo 0)"
 check "dante socket gone" "$(listening 1080 && echo 0 || echo 1)"
 check "tinyproxy socket gone" "$(listening 8888 && echo 0 || echo 1)"
 check "/health reports not ready" \

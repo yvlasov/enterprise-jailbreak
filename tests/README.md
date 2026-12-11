@@ -1,7 +1,7 @@
 # Tests
 
 Four suites, deliberately layered: `smoke.py` checks the state machine in
-isolation and runs in seconds; `gateway.py` exercises the budget state math;
+isolation and runs in seconds; `gateway.py` unit-tests failure classes and the OTP guard;
 `e2e.sh` checks the same behaviour against the real image with a stubbed tunnel;
 `ladder.sh` tests the reset ladder against stub binaries. Neither needs VPN
 credentials or access to a corporate network — the tunnel is stubbed both times.
@@ -12,7 +12,7 @@ credentials or access to a corporate network — the tunnel is stubbed both time
 | Needs root / `NET_ADMIN` | no | no | yes (container only) | yes (container only) |
 | Runtime | ~30s | <1s | ~2min | ~30s |
 | Stub VPN | a shell command | injected clock | dummy network interface | stub `snxctl`/`snx-rs` |
-| Stub proxy | `python -m http.server` | N/A (budget only) | real danted and tinyproxy | N/A |
+| Stub proxy | `python -m http.server` | N/A (pure functions) | real danted and tinyproxy | N/A |
 
 ## smoke.py — state machine
 
@@ -41,8 +41,10 @@ Covers:
   ready match is not blocked by an undrained pipe
 - **auto-restart** — degrade → backoff → re-dial → RUNNING without a human
 - **redaction** — secrets never reach captured output
-- **gateway budget** — cooldown blocks dials, state survives process restarts,
-  ipc pacing, OTP reuse guard
+- **no pacing + OTP guard** — back-to-back dials are not delayed; a reused
+  OTP is refused (rc 76) without dialing
+- **DEGRADED state** — 2 misses → DEGRADED + proxies down, recovery → RUNNING,
+  3rd miss → teardown → FAILED with `last_error`
 - **dns_prelink** — `on_healthy` hook runs before the link gate (wiring before validating)
 - **proxy double-start** — start over a running daemon is a no-op, stop really stops
 - **degrade stop uptime** — on_degraded stop clears uptime in DEGRADED
@@ -62,7 +64,7 @@ Covers:
   keeps DEGRADED state, auto_restart still scheduled
 - **health recovery** — one miss then OK: consecutive_failures resets,
   proxies_down False, on_healthy hook re-runs, proxies restarted
-- **start from DEGRADED** — start() proceeds (not in the guard tuple) → RUNNING
+- **start from DEGRADED** — start() is refused (rc 1) — stop first
 - **start from FAILED** — start() proceeds (not in the guard tuple) → RUNNING
 - **stop during start** — stop() mid-STARTING documents the pre-fix race
   (start completes past STOPPING check; abort at phase boundary is a future fix)
@@ -70,23 +72,18 @@ Covers:
   (max_restarts=0), restarts counter documented
 - **_run_command timeout** — stub sleeps past timeout → rc=-1 (RC_TIMEOUT),
   process killed/reaped, partial output kept
-- **_gateway_block refusal** — cooldown in memory → start() returns rc=75
-  without dialing
-- **_save failure tolerance** — unwritable GATEWAY_STATE_FILE path:
-  note_failure/_save don't raise; in-memory budget still functions
 - **_parse_arg gap** — tightly coupled to FastAPI Request; not extractable
   for host-side unit testing (tested indirectly via e2e)
 
-## gateway.py — budget unit tests
+## gateway.py — classification and OTP guard
 
 ```bash
 .venv/bin/python tests/gateway.py
 ```
 
 Covers: failure classification (`ipc`, `auth`, `noanswer`, `link`, `client`),
-dial spacing, failure-driven backoff (exponential, class-aware), IPC flat
-pacing, state persistence across process restart, OTP reuse window, env
-enablement toggle.
+the OTP reuse window, `OTP_REUSE_WINDOW` env parsing (unset → disabled,
+invalid → error), and the rc → HTTP mapping (76 → 409).
 
 ## e2e.sh — the real image
 
@@ -129,12 +126,13 @@ tests/ladder.sh              # against the current image
 BUILD=1 tests/ladder.sh      # build it first
 ```
 
-Tests the reset ladder against stub `snxctl`/`snx-rs` binaries inside a running
-container: responsive daemon (one `snxctl disconnect`, no bounce), stuck daemon
-hanging (timeout → local daemon restart), stuck daemon answering error
-(timeout → local daemon restart). Verifies the ladder costs exactly one
-gateway call when the daemon is responsive, and falls back to local bounce
-when it is not.
+Tests the disconnect ladder against stub `snxctl`/`snx-rs` binaries inside a
+running container: responsive daemon (one `snxctl disconnect`, no bounce),
+hung daemon (3 s timeout → SIGKILL + relaunch), daemon answering "Cannot read
+reply" (immediate kill + relaunch), a daemon that cannot start (exit 1),
+`--if-dirty` no-op on a clean daemon, and the expect script's 3 s
+post-password window (instant confirm connects, slow confirm → `[noanswer]`
++ disconnect).
 
 Overrides: `IMAGE`, `NAME`.
 

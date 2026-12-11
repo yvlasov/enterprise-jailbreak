@@ -1,13 +1,12 @@
 #!/bin/bash
-# snx-rs daemon lifecycle — the automated replacement for "restart the whole
-# container" when the daemon is stuck. Everything here is LOCAL: it never
-# contacts the gateway, so it never feeds the anti-DDoS counter.
+# snx-rs daemon lifecycle. Everything here is LOCAL — it never contacts the
+# gateway. The daemon is only ever stopped because it is wedged (it did not
+# answer a disconnect within 3s), and a wedged daemon may not process SIGTERM
+# while blocked on the network, so stop is SIGKILL straight away.
+# Tunnel debris (interface, routes) is the reset script's job, not this one's.
 #
-# A stuck daemon is worse than dead: it can sit in a connect-retry loop and
-# keep knocking on the gateway minutes after every client script gave up.
-# SIGTERM may not be processed while it blocks on the network, so escalate to
-# SIGKILL and clear the stale lock. Any tunnel debris (interface, routes) is
-# the reset script's job, not this one's.
+# Exit status: 0 when the requested end state holds (restart/start: a daemon
+# is alive; stop: none is), 1 otherwise — callers turn that into FAILED(daemon).
 set +e
 
 PATTERN='snx-rs --mode command'
@@ -18,55 +17,58 @@ LOCK=/run/snx-rs.lock
 daemon_pids() { pgrep -f "$PATTERN"; }
 daemon_pid() { daemon_pids | head -1; }
 
+# Poll instead of a fixed sleep: up to 2s, done as soon as the state holds.
+wait_for() {
+    local want=$1 _
+    for _ in $(seq 1 20); do
+        if [ "$want" = up ]; then [ -n "$(daemon_pid)" ] && return 0
+        else [ -z "$(daemon_pid)" ] && return 0; fi
+        sleep 0.1
+    done
+    return 1
+}
+
 launch() {
     [ -f "$LOG" ] || { : > "$LOG" 2>/dev/null; chmod 600 "$LOG" 2>/dev/null; }
     # No `tee`: same reasoning as entrypoint.sh — keep the pipeline child-free.
     setsid sh -c "exec snx-rs --mode command --config-file $CONF >> $LOG 2>&1" \
         </dev/null >/dev/null 2>&1 &
-    sleep 1
+    if wait_for up; then
+        echo "[daemon] started (pid $(daemon_pid))"
+        return 0
+    fi
+    echo "[daemon] FAILED to start — see $LOG"
+    return 1
 }
 
 stop() {
-    local pid pids i
+    local pids
     pids=$(daemon_pids)
-    [ -n "$pids" ] || { echo "[daemon] not running"; return 0; }
-    # Signal every match: a launch wrapper or a stray second daemon would
-    # otherwise survive the first pid and keep the lock.
-    for pid in $pids; do
-        echo "[daemon] stopping pid $pid"
-        kill "$pid" 2>/dev/null
-        for i in $(seq 1 10); do
-            kill -0 "$pid" 2>/dev/null || break
-            sleep 0.5
-        done
-        if kill -0 "$pid" 2>/dev/null; then
-            echo "[daemon] ignored SIGTERM for 5s (blocked on the network?) — SIGKILL"
-            kill -9 "$pid" 2>/dev/null
-            sleep 0.5
-        fi
-    done
+    [ -n "$pids" ] || { echo "[daemon] not running"; rm -f "$LOCK"; return 0; }
+    # Every match: a launch wrapper or a stray second daemon would otherwise
+    # survive and keep the lock.
+    echo "[daemon] killing pid(s) ${pids//$'\n'/ }"
+    # shellcheck disable=SC2086  # word-split on purpose: one arg per pid
+    kill -9 $pids 2>/dev/null
     rm -f "$LOCK"
+    wait_for down || { echo "[daemon] still alive after SIGKILL"; return 1; }
 }
 
 case "$1" in
     start)
         pid=$(daemon_pid)
-        if [ -n "$pid" ]; then
-            echo "[daemon] already running (pid $pid)"
-        else
-            launch
-            echo "[daemon] started (pid $(daemon_pid))"
-        fi
+        if [ -n "$pid" ]; then echo "[daemon] already running (pid $pid)"; exit 0; fi
+        launch; exit $?
         ;;
-    stop)    stop ;;
-    restart) stop; launch; echo "[daemon] restarted (pid $(daemon_pid))" ;;
+    stop)    stop; exit $? ;;
+    restart) stop; launch; exit $? ;;
     status)
         pid=$(daemon_pid)
-        [ -n "$pid" ] && echo "[daemon] running (pid $pid)" || echo "[daemon] not running"
+        if [ -n "$pid" ]; then echo "[daemon] running (pid $pid)"; exit 0; fi
+        echo "[daemon] not running"; exit 1
         ;;
     *)
         echo "usage: snx-daemon.sh {start|stop|restart|status}" >&2
         exit 2
         ;;
 esac
-exit 0
